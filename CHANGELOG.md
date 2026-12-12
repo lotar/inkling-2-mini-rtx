@@ -2,6 +2,35 @@
 
 All notable changes to **DUNNO** (**Deep Unified Neural Network Optimizer**) are documented in this file.
 
+## [1.0.2] — 2026-12-12
+
+Strict bugfix, numerics-parity, and upstream-Metal-sync patch release (`VERSION=1.0.2`) bundling KL-proven Blackwell defaults (`rtx5090/`, `rtx6000/`, `colab/`), hardened KL & SWE-bench/proxy hygiene (`proxy/`, `swebench/`, `benchmarks/`), and the Apple Silicon Metal 4 upstream sync + chip-aware Qwen4 Metal projection fix (`patches/metal/0001`–`0004` on `ashhart/TensorFold@40c4595f9`) — preserving `0 B` default inference SSD writes (`--prompt-cache-disk` OFF) and full TensorFold/MiaAI upstream attribution.
+
+### Fixed & Hardened
+- **KL-Proven Blackwell Precision Defaults (`rtx5090/`, `rtx6000/`, `colab/dunno_colab_g4.sh`, `BENCHMARKS.md`, `RECOMMENDED_ENV.md`):**
+  - Backed by a hardened **8-config Blackwell `sm_120` KL matrix** (16 prompts spanning `46–28,696` prompt tokens, `160–190` ordered `reasoning_content + content` logprob steps/prompt) and a **300-run 5-seed [`pi20-bench`](https://github.com/jamesarslan/pi20-bench)** audit (`100` attempts/config across seeds `113, 227, 349, 461, 577`; thanking **James Arslan** for the `pi20-bench` feedback!):
+  - **RTX 5090 (32 GB) Exact Default → `B_ring` (`RING_KV_BF16=1`, rest `0`):** `#1` KL (`2.94e-4` Med KL0, `0.046` Max MKL, `16/16` P16), `#1` 5-seed `pi20-bench` (`97/100` clean, `5/5` `#09` Atomic Ledger, `0` timeouts, `1,853.79s` wall), and `+2.70 GiB` 262K boot margin (40/48 attention visits in BF16; resolves PR `#4` Windows WDDM boot tightness).
+  - **RTX 5090 Opt-In `FAST_FP8` Preset (`C_ring`: `RING_KV_BF16=1, ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1, FOUROVERSIX=0`):** Documented explicitly alongside `B_ring` (`22,014 tok/s` cold 20K prefill `+60.8%`, `297.5 tok/s` `c=1`, `494.3 tok/s` `c=4` `+13.1%`, `+3.31 GiB` WDDM-safe 262K boot margin).
+  - **RTX PRO 6000 (96 GB) & Colab G4 Default → `R` / `B_both` (`FULL_KV_BF16=1`, `RING_KV_BF16=1`, rest `0`):** Exact `0.000e+00` KL reference across all 48 attention visits with `>55 GiB` VRAM headroom.
+  - **`DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0`:** Kept OFF after live RTX 5090 `sm_120` testing showed it regressed both cold prefill speed (`-6.0%` to `-9.1%`) and KL (`Med KL0` `1.02e-3 → 3.95e-3`).
+  - *Follow-up tracking note:* `DUNNO_INKLING2_SHARED_COSTS_SPEC` / `DUNNO_INKLING2_HOLD_COSTS_SPEC` in `rtx5090/docker-compose.yml` currently retain the measured RTX 5090 curve (captured under `V100` `ATTN_FP8=1`); dedicated `ATTN_FP8=0` (`B_ring`) cost-curve recalibration is tracked alongside `v1.0.2`.
+- **Hardened KL Verification Harness (`benchmarks/verify_numerics_kl.py` + `benchmarks/test_verify_numerics_kl.py`):**
+  - Fixed the silent `reasoning_content` drop bug: `_extract_token_steps` now parses **ordered `logprobs.reasoning_content + logprobs.content`** starting at exact token 0 (never silently ignoring thinking tokens).
+  - Updated `capture` defaults to `--reasoning-effort medium` (top-level `reasoning_effort`, supporting `medium`/`max`), `--max-tokens 192`, and a hard `>= 64` logprob-step assertion (`--min-steps 64`), plus short-prefix rejection in `compare_captures` (degenerate `<64`-token outputs can never pass `EQUIVALENT`).
+- **Apple Silicon Metal 4 Upstream Sync & Chip-Aware Qwen4 Projection (`patches/metal/0001`–`0004`, `scripts/build_metal.sh`):**
+  - Synced pinned Apple Silicon Metal base to `ashhart/TensorFold@40c4595f9ee24e8da9daaad814eddf4c75c4ae85` (`+634` commits ahead of `ee3be612b`, gaining opt-in `DUNNO_PREFILL_BETWEEN` / `TENSORFOLD_PREFILL_BETWEEN`, `#7531` pipelined shared rounds, `#7545` Qwen4 DFlash2 tap gather, and `#5831` split residency sets; verified `13/13` bit-exact SHA-256 parity vs `v1.0.1`, `0 B` SSD writes).
+  - Added `0004-dunno-v102-qwen4-metal-chip-projection.patch`:
+    - Fixes `metal_safetensors_experts.zig` `q4_route` dispatch to 32-lane SIMD (`#6663`) restoring 100% bit-exact Qwen4-35B-A3B-NVFP4 inference.
+    - Selects Qwen4 Metal dense projection default by Apple Silicon chip tier (**Ultra = `.wide`**, **Base / Pro / Max = `.scalar`**) with explicit `DUNNO_QWEN4_METAL_PROJECTION` / `TF_QWEN4_METAL_PROJECTION={scalar,wide,auto}` override — fixing upstream `#6547`'s M5 Max decode regression (`-5.5%`/`-7.5%` idle, `-33%` to `-56%` under memory pressure) with 100% bit-exact SHA-256 parity (`+5.83%` T1, `-0.30%` T2 vs `v1.0.1`).
+- **Proxy & SWE-bench Evaluation Hygiene Hardening (`proxy/dunno_proxy.py`, `swebench/`):**
+  - **Attempt-isolated compaction (`X-Dunno-Attempt-Id`) & atomic watermark rollback:** Isolates compaction watermarks per attempt/session and rolls back state atomically on upstream failure so retries never corrupt KV prefixes.
+  - **Small-cap `<1024` `thinking_budget` guard (`DUNNO_SMALL_CAP_THINK_GUARD=1`):** Prevents thinking models under `--reasoning-effort max` from exhausting small `max_tokens` (`<1024`) caps inside `<think>` with empty `content`.
+  - **Structured JSON-safe compaction (`DUNNO_COMPACT_STRUCTURED=1`) & opt-in delete-only compaction (`DUNNO_COMPACT_DELETE_ONLY=0`):** Preserves structured tool/JSON message invariants during compaction.
+  - **`seed` forwarding & SSE partial-JSON EOF `502` rejection:** Forwards caller `seed` deterministically and rejects truncated/partial-JSON SSE EOF streams with HTTP `502` instead of silently truncating replies.
+  - **SWE-bench harness hardening (`swebench/`):** Immutable tail `seconds_left` + `$PIPESTATUS[0]` + stall breaker in `mini_local.yaml` / `host_mini_swe_try_finally.patch`, patched host enforcement in `run_swebench.sh`, and `--strict-parity` verification in `verify_regrade.py` (with full offline unit tests in `swebench/test_harness_hygiene.py`).
+
+---
+
 ## [1.0.1] — 2026-12-11
 
 Point release **`1.0.1`** (`VERSION=1.0.1`) integrating 7 independently verified inference-engine and proxy upgrades across CUDA SM120 (`0083`–`0085`), Apple Silicon Metal 4 (`0003-dunno-v101-metal-speed-kv-safety.patch`), and `proxy/dunno_proxy.py` (`130` unit tests) — preserving `0 B` default inference SSD writes and strict zero-benchmax discipline.

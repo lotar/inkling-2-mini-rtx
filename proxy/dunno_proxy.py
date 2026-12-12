@@ -99,7 +99,7 @@ def _read_release_version() -> str:
                     return val
         except Exception:
             pass
-    return "1.0.1"
+    return "1.0.2"
 
 
 def _read_git_sha() -> Optional[str]:
@@ -915,6 +915,9 @@ class DunnoProxyConfig:
     context_compact_trigger_tokens: int = 0  # 0 = auto (210000 in minimal mode, else ratio * context_window)
     context_compact_step: int = 8
     context_compact_min_yield_chars: int = 24000
+    compact_structured: bool = True
+    compact_delete_only: bool = False
+    small_cap_think_guard: bool = True
     context_window: int = 262144
     upstream_retry_once: bool = True
     sse_early_headers_sec: Optional[float] = None
@@ -1174,6 +1177,9 @@ class DunnoProxyConfig:
             context_compact_trigger_tokens=max(0, int(compact_limit_raw)),
             context_compact_step=max(2, int(e("CONTEXT_COMPACT_STEP", "8"))),
             context_compact_min_yield_chars=max(1, int(compact_min_yield_raw)),
+            compact_structured=_env_bool("DUNNO_COMPACT_STRUCTURED", True),
+            compact_delete_only=_env_bool("DUNNO_COMPACT_DELETE_ONLY", False),
+            small_cap_think_guard=_env_bool("DUNNO_SMALL_CAP_THINK_GUARD", True),
             context_window=int(e("CONTEXT_WINDOW", "262144")),
             upstream_retry_once=_env_bool("UPSTREAM_RETRY_ONCE", True),
             sse_early_headers_sec=sse_early,
@@ -1419,6 +1425,51 @@ class BoundedWatermarkTracker:
         return wm1, self._active_pass(wm1, wm2, wm3)
 
 
+class PendingWatermarkCommit:
+    """Deferred atomic watermark update committed strictly after upstream HTTP 200 success."""
+
+    def __init__(
+        self,
+        *,
+        fp: str,
+        levels: Tuple[int, int, int],
+        prev_levels: Tuple[int, int, int],
+        freed: int,
+        compacted_count: int,
+        inc_freed: int,
+    ) -> None:
+        self.fp = fp
+        self.levels = levels
+        self.prev_levels = prev_levels
+        self.freed = int(freed)
+        self.compacted_count = int(compacted_count)
+        self.inc_freed = int(inc_freed)
+        self._lock = threading.Lock()
+        self.committed = False
+
+    def commit(self, state: "RuntimeState") -> bool:
+        with self._lock:
+            if self.committed:
+                return False
+            self.committed = True
+        wm1, wm2, wm3 = self.levels
+        state.compaction_watermarks.update_levels(self.fp, wm1, wm2, wm3)
+        state.metrics.inc("context_compactions", 1)
+        state.log(
+            f"context-compact: freed {self.freed} chars (+{self.inc_freed} inc) across {self.compacted_count} old messages "
+            f"(watermarks=({wm1},{wm2},{wm3}))"
+        )
+        return True
+
+
+def commit_pending_watermark(
+    state: "RuntimeState", pending: Optional[PendingWatermarkCommit]
+) -> bool:
+    if pending is None:
+        return False
+    return pending.commit(state)
+
+
 class BoundedTokenCalibrationTracker:
     """Thread-safe LRU-bounded live prompt-token calibration tracker (tokenizer-independent)."""
 
@@ -1647,7 +1698,12 @@ class RuntimeState:
             )
             return remapped
 
-    def record_prompt_tokens(self, body: Dict[str, Any], usage_obj: Optional[Dict[str, Any]]) -> None:
+    def record_prompt_tokens(
+        self,
+        body: Dict[str, Any],
+        usage_obj: Optional[Dict[str, Any]],
+        attempt_id: str = "",
+    ) -> None:
         if not isinstance(usage_obj, dict) or not isinstance(body, dict):
             return
         ptok = int(usage_obj.get("prompt_tokens") or 0)
@@ -1656,7 +1712,7 @@ class RuntimeState:
         msgs = body.get("messages")
         if not isinstance(msgs, list) or not msgs:
             return
-        fp = conversation_fingerprint(msgs)
+        fp = conversation_fingerprint(msgs, attempt_id=attempt_id)
         est_chars = estimate_prompt_chars(body)
         self.token_calibration.record(fp, est_chars, ptok)
 
@@ -1783,8 +1839,62 @@ def text_of(messages: List[Dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
-def conversation_fingerprint(messages: List[Dict[str, Any]]) -> str:
-    """Stable fingerprint of a conversation based solely on first system + first user message."""
+def _sanitize_attempt_id(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    return s[:128]
+
+
+def _extract_attempt_id(headers: Any = None, body: Optional[Dict[str, Any]] = None) -> str:
+    """Extract opaque attempt ID from `X-Dunno-Attempt-Id` header or transport metadata (never prompt text)."""
+    if headers is not None:
+        hdr = None
+        if hasattr(headers, "get"):
+            hdr = headers.get("X-Dunno-Attempt-Id") or headers.get("x-dunno-attempt-id")
+        aid = _sanitize_attempt_id(hdr)
+        if aid:
+            return aid
+    if isinstance(body, dict):
+        aid = _sanitize_attempt_id(body.get("dunno_attempt_id"))
+        if aid:
+            return aid
+        eb = body.get("extra_body")
+        if isinstance(eb, dict):
+            aid = _sanitize_attempt_id(eb.get("attempt_id") or eb.get("dunno_attempt_id"))
+            if aid:
+                return aid
+    return ""
+
+
+def _strip_proxy_meta(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip proxy-only transport fields before forwarding upstream so prompt/request remains clean."""
+    if not isinstance(body, dict):
+        return body
+    has_top = "dunno_attempt_id" in body
+    eb = body.get("extra_body")
+    has_eb = isinstance(eb, dict) and ("attempt_id" in eb or "dunno_attempt_id" in eb)
+    if not has_top and not has_eb:
+        return body
+    cleaned = dict(body)
+    cleaned.pop("dunno_attempt_id", None)
+    if has_eb:
+        neb = {k: v for k, v in eb.items() if k not in ("attempt_id", "dunno_attempt_id")}
+        if neb:
+            cleaned["extra_body"] = neb
+        else:
+            cleaned.pop("extra_body", None)
+    return cleaned
+
+
+def conversation_fingerprint(messages: List[Dict[str, Any]], attempt_id: str = "") -> str:
+    """Stable fingerprint of a conversation based solely on first system + first user message.
+
+    When `attempt_id` is provided (via `X-Dunno-Attempt-Id`), namespaces mutable proxy state
+    as `<fp24>::<attempt_id>` without ever mutating prompt tokens (preserving 100% KV prefix sharing).
+    """
     sys_txt = ""
     user_txt = ""
     for m in messages or []:
@@ -1798,7 +1908,9 @@ def conversation_fingerprint(messages: List[Dict[str, Any]]) -> str:
         if sys_txt and user_txt:
             break
     blob = f"SYS:{sys_txt}\n---\nUSR:{user_txt}".encode("utf-8", "replace")
-    return hashlib.sha256(blob).hexdigest()[:24]
+    fp = hashlib.sha256(blob).hexdigest()[:24]
+    aid = _sanitize_attempt_id(attempt_id)
+    return f"{fp}::{aid}" if aid else fp
 
 
 def _is_hollow_completion(obj: Any) -> Tuple[bool, str]:
@@ -1824,7 +1936,7 @@ def _is_hollow_completion(obj: Any) -> Tuple[bool, str]:
 def _is_transient_failure(code: int, j: Any) -> bool:
     if code == 499:
         return False
-    if code in (500, 502, 503, 504):
+    if code in (429, 500, 502, 503, 504):
         return True
     if code == 200:
         hollow, _ = _is_hollow_completion(j)
@@ -1842,6 +1954,42 @@ def _canon_obj(x: Any) -> Any:
     if isinstance(x, list):
         return [_canon_obj(v) for v in x]
     return x
+
+
+def _strip_trailing_commas_outside_strings(s: str) -> str:
+    """Remove trailing commas before `}` or `]` strictly outside JSON double-quoted strings."""
+    out: List[str] = []
+    n = len(s)
+    i = 0
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = s[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            if j < n and s[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def repair_tool_call_json(raw_args: Any) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -1882,12 +2030,12 @@ def repair_tool_call_json(raw_args: Any) -> Tuple[Optional[Dict[str, Any]], bool
         return None, False
     except Exception:
         pass
-    # Light safe repair: strip surrounding markdown fence and trailing commas before } or ]
+    # Light safe repair: strip surrounding markdown fence and trailing commas outside quoted strings
     cand = s
     if cand.startswith("```"):
         cand = re.sub(r"^```(?:json)?\s*\n?", "", cand)
         cand = re.sub(r"\n?```\s*$", "", cand).strip()
-    cand_no_trailing = re.sub(r",\s*([}\]])", r"\1", cand)
+    cand_no_trailing = _strip_trailing_commas_outside_strings(cand)
     try:
         obj = json.loads(cand_no_trailing)
         if isinstance(obj, dict):
@@ -2000,6 +2148,11 @@ _COMPACT_LEVEL_SPECS: Dict[int, Tuple[int, int, int, int]] = {
     3: (300, 200, 0, 0),        # level 3: tool calls intact + first 200 chars of tool/user output + all reasoning
 }
 
+_COMPACT_FAILURE_LINE_RE = re.compile(
+    r"(?:AssertionError|Traceback \(most recent call last\)|^---\s*FAIL:|^FAIL\b|\bFAILED\b|\bERROR:|panic:|error\[E\d+\]|Expected:|Received:)",
+    re.MULTILINE,
+)
+
 
 def _compact_str(s: str, min_len: int = 3000, head: int = 1000, tail: int = 800) -> Tuple[str, int]:
     if len(s) <= min_len:
@@ -2014,7 +2167,418 @@ def _compact_str(s: str, min_len: int = 3000, head: int = 1000, tail: int = 800)
     return new_s, max(0, len(s) - len(new_s))
 
 
-def _compact_single_message(m: Dict[str, Any], level: int) -> Tuple[Dict[str, Any], int]:
+def _compact_str_delete_only(
+    s: str,
+    min_len: int = 3000,
+    head: int = 1000,
+    tail: int = 800,
+    force_hard_overflow: bool = False,
+) -> Tuple[str, int]:
+    """Delete whole newline-delimited middle lines with ZERO inserted marker tokens (Zero-RoPE splice safe)."""
+    if len(s) <= min_len:
+        return s, 0
+    head = max(0, int(head))
+    tail = max(0, int(tail))
+    if len(s) - (head + tail) <= 100:
+        return s, 0
+
+    nl_ends: List[int] = []
+    pos = s.find("\n")
+    while pos != -1:
+        nl_ends.append(pos + 1)
+        pos = s.find("\n", pos + 1)
+
+    if not nl_ends:
+        if not force_hard_overflow:
+            return s, 0
+        new_s = (s[:head] + s[-tail:]) if tail > 0 else s[:head]
+        return new_s, max(0, len(s) - len(new_s))
+
+    cut_start = -1
+    for b in nl_ends:
+        if b <= head:
+            cut_start = b
+        else:
+            break
+    if cut_start < 0:
+        limit = len(s) - tail if tail > 0 else len(s)
+        for b in nl_ends:
+            if b < limit:
+                cut_start = b
+                break
+    if cut_start < 0:
+        return s, 0
+
+    if tail > 0:
+        target_tail = len(s) - tail
+        cut_end = -1
+        for b in nl_ends:
+            if b >= target_tail and b > cut_start:
+                cut_end = b
+                break
+        if cut_end < 0:
+            for b in reversed(nl_ends):
+                if b > cut_start:
+                    cut_end = b
+                    break
+        if cut_end < 0 or (cut_end - cut_start) <= 100:
+            return s, 0
+        new_s = s[:cut_start] + s[cut_end:]
+    else:
+        if (len(s) - cut_start) <= 100:
+            return s, 0
+        new_s = s[:cut_start]
+
+    return new_s, max(0, len(s) - len(new_s))
+
+
+def _extract_failure_excerpt(text: str, max_chars: int = 240) -> str:
+    """Deterministically extract up to 3 concise failure/assertion lines from dropped output."""
+    if not text or not _COMPACT_FAILURE_LINE_RE.search(text):
+        return ""
+    matched: List[str] = []
+    seen: Set[str] = set()
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s in seen:
+            continue
+        if _COMPACT_FAILURE_LINE_RE.search(s):
+            seen.add(s)
+            matched.append(s[:160])
+    if not matched:
+        return ""
+    # Prefer the final failure/assertion summary lines (most diagnostic in pytest/go/jest/unittest)
+    chosen = matched[-3:]
+    excerpt = "\n".join(chosen)
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[-max_chars:]
+    return excerpt
+
+
+def _find_top_level_str_field_spans(raw: str, target_keys: Set[str]) -> Dict[str, Tuple[int, int]]:
+    """Locate exact raw character spans `(val_start, val_end)` for top-level JSON string fields."""
+    spans: Dict[str, Tuple[int, int]] = {}
+    dec = json.JSONDecoder()
+    n = len(raw)
+    i = 0
+    while i < n and raw[i] in " \t\r\n":
+        i += 1
+    if i >= n or raw[i] != "{":
+        return spans
+    i += 1
+    while i < n:
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n or raw[i] == "}":
+            break
+        if raw[i] == ",":
+            i += 1
+            continue
+        if raw[i] != '"':
+            break
+        try:
+            key, next_i = dec.raw_decode(raw, i)
+        except Exception:
+            break
+        i = next_i
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n or raw[i] != ":":
+            break
+        i += 1
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        val_start = i
+        try:
+            val, val_end = dec.raw_decode(raw, val_start)
+        except Exception:
+            break
+        if isinstance(key, str) and key in target_keys and isinstance(val, str):
+            spans[key] = (val_start, val_end)
+        i = val_end
+    return spans
+
+
+def _escaped_nl_ends_in_json_str(inner: str) -> List[int]:
+    """Return offsets right after each unescaped `\\n` sequence inside a raw JSON string interior."""
+    ends: List[int] = []
+    pos = inner.find("\\n")
+    while pos != -1:
+        bs = 0
+        k = pos - 1
+        while k >= 0 and inner[k] == "\\":
+            bs += 1
+            k -= 1
+        if (bs % 2) == 0:
+            ends.append(pos + 2)
+        pos = inner.find("\\n", pos + 2)
+    return ends
+
+
+def _safe_json_str_boundaries(inner: str) -> List[int]:
+    """Return all valid character cut offsets inside a raw JSON string interior (never splitting escapes)."""
+    out: List[int] = [0]
+    i = 0
+    n = len(inner)
+    while i < n:
+        if inner[i] == "\\":
+            if i + 1 < n and inner[i + 1] == "u" and i + 6 <= n:
+                i += 6
+            else:
+                i += 2
+        else:
+            i += 1
+        if i <= n:
+            out.append(i)
+    return out
+
+
+def _compact_structured_json_delete_only(
+    s: str,
+    min_len: int,
+    head: int,
+    tail: int,
+    force_hard_overflow: bool = False,
+) -> Optional[Tuple[str, int]]:
+    """Pure delete-only compaction strictly inside raw JSON string values (0 inserted tokens, valid JSON)."""
+    target_keys = {"output", "output_head", "output_tail"}
+    spans = _find_top_level_str_field_spans(s, target_keys)
+    if not spans:
+        return None
+    cand = s
+    changed = False
+    for key, (val_start, val_end) in sorted(spans.items(), key=lambda kv: kv[1][0], reverse=True):
+        if val_end - val_start < 2 or cand[val_start] != '"' or cand[val_end - 1] != '"':
+            continue
+        inner = cand[val_start + 1 : val_end - 1]
+        eff_min = min_len if key == "output" else max(300, min_len // 2)
+        if len(inner) <= eff_min:
+            continue
+        eff_head = head if key == "output" else (max(120, head // 2) if key == "output_head" else 0)
+        eff_tail = tail if key == "output" else (max(120, tail // 2) if key == "output_tail" else 0)
+        if len(inner) - (eff_head + eff_tail) <= 100:
+            continue
+
+        nl_ends = _escaped_nl_ends_in_json_str(inner)
+        cut_start = -1
+        cut_end = -1
+        if nl_ends:
+            if eff_head == 0:
+                cut_start = 0
+            else:
+                for b in nl_ends:
+                    if b <= eff_head:
+                        cut_start = b
+                    else:
+                        break
+                if cut_start < 0:
+                    limit = len(inner) - eff_tail if eff_tail > 0 else len(inner)
+                    for b in nl_ends:
+                        if b < limit:
+                            cut_start = b
+                            break
+            if cut_start >= 0:
+                if eff_tail > 0:
+                    target_tail = len(inner) - eff_tail
+                    for b in nl_ends:
+                        if b >= target_tail and b > cut_start:
+                            cut_end = b
+                            break
+                    if cut_end < 0:
+                        for b in reversed(nl_ends):
+                            if b > cut_start:
+                                cut_end = b
+                                break
+                else:
+                    cut_end = len(inner)
+        elif force_hard_overflow:
+            bounds = _safe_json_str_boundaries(inner)
+            cut_start = 0
+            for b in bounds:
+                if b <= eff_head:
+                    cut_start = b
+                else:
+                    break
+            if eff_tail > 0:
+                target_tail = len(inner) - eff_tail
+                cut_end = len(inner)
+                for b in bounds:
+                    if b >= target_tail and b > cut_start:
+                        cut_end = b
+                        break
+            else:
+                cut_end = len(inner)
+
+        if cut_start < 0 or cut_end <= cut_start or (cut_end - cut_start) <= 100:
+            continue
+        next_cand = cand[: val_start + 1 + cut_start] + cand[val_start + 1 + cut_end :]
+        try:
+            parsed = json.loads(next_cand)
+            if isinstance(parsed, dict):
+                cand = next_cand
+                changed = True
+        except Exception:
+            continue
+
+    if not changed:
+        return s, 0
+    return cand, max(0, len(s) - len(cand))
+
+
+def _compact_json_field_value(
+    val: str,
+    min_len: int,
+    head: int,
+    tail: int,
+) -> Tuple[str, int]:
+    """Compact one string field of a structured JSON observation while preserving failure excerpts."""
+    if len(val) <= min_len:
+        return val, 0
+    head = max(0, int(head))
+    tail = max(0, int(tail))
+    removed = len(val) - (head + tail)
+    if removed <= 100:
+        return val, 0
+    dropped = val[head : len(val) - tail] if tail > 0 else val[head:]
+    kept_head = val[:head]
+    kept_tail = val[-tail:] if tail > 0 else ""
+    excerpt = _extract_failure_excerpt(dropped, max_chars=240)
+    if excerpt and (excerpt in kept_head or (kept_tail and excerpt in kept_tail)):
+        excerpt = ""
+    marker = f"\n...[compacted {removed} chars to stay within context window]...\n"
+    if tail > 0:
+        if excerpt:
+            cand = kept_head + marker + "[failure_excerpt]\n" + excerpt + "\n" + kept_tail
+        else:
+            cand = kept_head + marker + kept_tail
+    else:
+        if excerpt:
+            cand = kept_head + marker + "[failure_excerpt]\n" + excerpt
+        else:
+            cand = kept_head + marker
+    if len(cand) >= len(val):
+        return _compact_str(val, min_len=min_len, head=head, tail=tail)
+    return cand, max(0, len(val) - len(cand))
+
+
+def _compact_structured_json_str(
+    s: str,
+    min_len: int = 3000,
+    head: int = 1000,
+    tail: int = 800,
+    *,
+    delete_only: bool = False,
+    force_hard_overflow: bool = False,
+) -> Optional[Tuple[str, int]]:
+    """Detect structured JSON tool observations and compact only output string fields, keeping valid JSON."""
+    if len(s) <= min_len:
+        return None
+    stripped = s.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if not any(k in obj for k in ("output", "output_head", "output_tail", "returncode")):
+        return None
+
+    if delete_only:
+        return _compact_structured_json_delete_only(
+            s, min_len=min_len, head=head, tail=tail, force_hard_overflow=force_hard_overflow
+        )
+
+    new_obj = dict(obj)
+    changed = False
+    if isinstance(new_obj.get("output"), str) and len(new_obj["output"]) > min_len:
+        nc, freed_f = _compact_json_field_value(new_obj["output"], min_len=min_len, head=head, tail=tail)
+        if freed_f > 0:
+            new_obj["output"] = nc
+            changed = True
+    else:
+        sub_min = max(300, min_len // 2)
+        if isinstance(new_obj.get("output_head"), str) and len(new_obj["output_head"]) > sub_min:
+            nc_h, freed_h = _compact_json_field_value(
+                new_obj["output_head"],
+                min_len=sub_min,
+                head=max(120, head // 2),
+                tail=0,
+            )
+            if freed_h > 0:
+                new_obj["output_head"] = nc_h
+                changed = True
+        if isinstance(new_obj.get("output_tail"), str) and len(new_obj["output_tail"]) > sub_min:
+            if tail > 0:
+                nc_t, freed_t = _compact_json_field_value(
+                    new_obj["output_tail"],
+                    min_len=sub_min,
+                    head=0,
+                    tail=max(120, tail // 2),
+                )
+            else:
+                nc_t, freed_t = _compact_json_field_value(
+                    new_obj["output_tail"],
+                    min_len=sub_min,
+                    head=min(200, max(120, head)),
+                    tail=0,
+                )
+            if freed_t > 0:
+                new_obj["output_tail"] = nc_t
+                changed = True
+
+    if not changed:
+        return s, 0
+    new_s = json.dumps(new_obj, ensure_ascii=False, separators=(",", ":"))
+    freed = max(0, len(s) - len(new_s))
+    if freed <= 0:
+        return s, 0
+    return new_s, freed
+
+
+def _compact_text_payload(
+    s: str,
+    min_len: int,
+    head: int,
+    tail: int,
+    *,
+    structured: bool = True,
+    delete_only: bool = False,
+    force_hard_overflow: bool = False,
+) -> Tuple[str, int]:
+    if len(s) <= min_len:
+        return s, 0
+    if structured:
+        res = _compact_structured_json_str(
+            s,
+            min_len=min_len,
+            head=head,
+            tail=tail,
+            delete_only=delete_only,
+            force_hard_overflow=force_hard_overflow,
+        )
+        if res is not None:
+            return res
+    if delete_only:
+        return _compact_str_delete_only(
+            s,
+            min_len=min_len,
+            head=head,
+            tail=tail,
+            force_hard_overflow=force_hard_overflow,
+        )
+    return _compact_str(s, min_len=min_len, head=head, tail=tail)
+
+
+def _compact_single_message(
+    m: Dict[str, Any],
+    level: int,
+    *,
+    structured: bool = True,
+    delete_only: bool = False,
+    force_hard_overflow: bool = False,
+) -> Tuple[Dict[str, Any], int]:
     """Deterministically compact a single message at level 1, 2, or 3 without mutating `m`."""
     if not isinstance(m, dict) or level <= 0:
         return m, 0
@@ -2040,7 +2604,16 @@ def _compact_single_message(m: Dict[str, Any], level: int) -> Tuple[Dict[str, An
                     nm.pop(rk, None)
                     changed_r = True
                 else:
-                    nc_r, rf = _compact_str(rv, min_len=max(256, reas_min_len), head=100, tail=80)
+                    if delete_only:
+                        nc_r, rf = _compact_str_delete_only(
+                            rv,
+                            min_len=max(256, reas_min_len),
+                            head=100,
+                            tail=80,
+                            force_hard_overflow=force_hard_overflow,
+                        )
+                    else:
+                        nc_r, rf = _compact_str(rv, min_len=max(256, reas_min_len), head=100, tail=80)
                     if rf > 0:
                         nm[rk] = nc_r
                         changed_r = True
@@ -2052,7 +2625,15 @@ def _compact_single_message(m: Dict[str, Any], level: int) -> Tuple[Dict[str, An
         return m, 0
     c = m.get("content")
     if isinstance(c, str) and len(c) > min_len:
-        nc, freed = _compact_str(c, min_len=min_len, head=head, tail=tail)
+        nc, freed = _compact_text_payload(
+            c,
+            min_len=min_len,
+            head=head,
+            tail=tail,
+            structured=structured,
+            delete_only=delete_only,
+            force_hard_overflow=force_hard_overflow,
+        )
         if freed > 0:
             nm = dict(m)
             nm["content"] = nc
@@ -2065,7 +2646,15 @@ def _compact_single_message(m: Dict[str, Any], level: int) -> Tuple[Dict[str, An
             if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                 txt = part["text"]
                 if len(txt) > min_len:
-                    ntxt, freed = _compact_str(txt, min_len=min_len, head=head, tail=tail)
+                    ntxt, freed = _compact_text_payload(
+                        txt,
+                        min_len=min_len,
+                        head=head,
+                        tail=tail,
+                        structured=structured,
+                        delete_only=delete_only,
+                        force_hard_overflow=force_hard_overflow,
+                    )
                     if freed > 0:
                         if new_parts is None:
                             new_parts = list(c)
@@ -2096,6 +2685,10 @@ def _apply_compaction_levels(
     wm1: int,
     wm2: int = 0,
     wm3: int = 0,
+    *,
+    structured: bool = True,
+    delete_only: bool = False,
+    force_hard_overflow: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     """Deterministically apply nested monotone compaction watermarks `wm1 >= wm2 >= wm3 >= 0`.
 
@@ -2118,7 +2711,13 @@ def _apply_compaction_levels(
         if i == first_user_idx:
             continue
         lvl = 3 if i < e3 else (2 if i < e2 else 1)
-        nm, freed = _compact_single_message(cur_msgs[i], lvl)
+        nm, freed = _compact_single_message(
+            cur_msgs[i],
+            lvl,
+            structured=structured,
+            delete_only=delete_only,
+            force_hard_overflow=force_hard_overflow,
+        )
         if freed > 0:
             cur_msgs[i] = nm
             freed_total += freed
@@ -2130,6 +2729,10 @@ def _apply_compaction_range(
     msgs: List[Dict[str, Any]],
     watermark: int,
     pass_level: int = 1,
+    *,
+    structured: bool = True,
+    delete_only: bool = False,
+    force_hard_overflow: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     """Backward-compatible single-watermark wrapper over `_apply_compaction_levels`."""
     wm = max(0, int(watermark))
@@ -2139,6 +2742,9 @@ def _apply_compaction_range(
         wm1=wm,
         wm2=wm if pl >= 2 else 0,
         wm3=wm if pl >= 3 else 0,
+        structured=structured,
+        delete_only=delete_only,
+        force_hard_overflow=force_hard_overflow,
     )
 
 
@@ -2179,6 +2785,12 @@ def compact_context(
     min_yield_chars: Optional[int] = None,
     min_clear_chars: int = 0,
     include_tail: bool = False,
+    *,
+    attempt_id: str = "",
+    commit: bool = True,
+    pending_commits: Optional[List[PendingWatermarkCommit]] = None,
+    base_levels: Optional[Tuple[int, int, int]] = None,
+    force_hard_overflow: bool = False,
 ) -> Tuple[Dict[str, Any], int, int]:
     """Nested monotone watermark-quantized, min-yield-gated KV-prefix-preserving compaction.
 
@@ -2194,9 +2806,26 @@ def compact_context(
 
     max_eligible = len(msgs) - 8
     step = max(2, int(state.cfg.context_compact_step))
-    fp = conversation_fingerprint(msgs)
-    prev_wm1, prev_wm2, prev_wm3 = state.compaction_watermarks.get_levels(fp)
-    base_msgs, base_freed, _ = _apply_compaction_levels(msgs, prev_wm1, prev_wm2, prev_wm3)
+    fp = conversation_fingerprint(msgs, attempt_id=attempt_id)
+    prev_wm1, prev_wm2, prev_wm3 = (
+        base_levels if base_levels is not None else state.compaction_watermarks.get_levels(fp)
+    )
+    # Length-regression guard: a shorter trajectory (e.g. fresh attempt without X-Dunno-Attempt-Id)
+    # MUST NEVER inherit a stale watermark beyond its eligible window.
+    if prev_wm1 > max_eligible:
+        prev_wm1, prev_wm2, prev_wm3 = 0, 0, 0
+
+    structured = bool(state.cfg.compact_structured)
+    delete_only = bool(state.cfg.compact_delete_only)
+    base_msgs, base_freed, _ = _apply_compaction_levels(
+        msgs,
+        prev_wm1,
+        prev_wm2,
+        prev_wm3,
+        structured=structured,
+        delete_only=delete_only,
+        force_hard_overflow=force_hard_overflow,
+    )
     base_lens = [_msg_content_len(m) for m in base_msgs]
     first_user_idx = _first_user_msg_idx(msgs)
 
@@ -2234,7 +2863,13 @@ def compact_context(
         cand_idx = 0
         for i in range(scan_start, max_cand):
             if i != first_user_idx:
-                nm, _ = _compact_single_message(msgs[i], lvl)
+                nm, _ = _compact_single_message(
+                    msgs[i],
+                    lvl,
+                    structured=structured,
+                    delete_only=delete_only,
+                    force_hard_overflow=force_hard_overflow,
+                )
                 delta = max(0, base_lens[i] - _msg_content_len(nm))
                 running_inc += delta
             next_pos = i + 1
@@ -2281,18 +2916,32 @@ def compact_context(
         return body, 0, 0
 
     new_wm1, new_wm2, new_wm3 = chosen_wms
-    chosen_msgs, chosen_freed, chosen_count = _apply_compaction_levels(msgs, new_wm1, new_wm2, new_wm3)
+    chosen_msgs, chosen_freed, chosen_count = _apply_compaction_levels(
+        msgs,
+        new_wm1,
+        new_wm2,
+        new_wm3,
+        structured=structured,
+        delete_only=delete_only,
+        force_hard_overflow=force_hard_overflow,
+    )
     if chosen_freed <= base_freed:
         return body, 0, 0
 
-    state.compaction_watermarks.update_levels(fp, new_wm1, new_wm2, new_wm3)
+    pending = PendingWatermarkCommit(
+        fp=fp,
+        levels=(new_wm1, new_wm2, new_wm3),
+        prev_levels=(prev_wm1, prev_wm2, prev_wm3),
+        freed=chosen_freed,
+        compacted_count=chosen_count,
+        inc_freed=chosen_freed - base_freed,
+    )
+    if commit:
+        pending.commit(state)
+    elif pending_commits is not None:
+        pending_commits.append(pending)
     out = dict(body)
     out["messages"] = chosen_msgs
-    state.metrics.inc("context_compactions", 1)
-    state.log(
-        f"context-compact: freed {chosen_freed} chars (+{chosen_freed - base_freed} inc) across {chosen_count} old messages "
-        f"(watermarks=({new_wm1},{new_wm2},{new_wm3}))"
-    )
     return out, chosen_freed, chosen_count
 
 
@@ -2309,7 +2958,14 @@ def _first_match_int(pattern: re.Pattern, text: str) -> Optional[int]:
     return None
 
 
-def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[Dict[str, Any], bool]:
+def maybe_compact_proactive(
+    body: Dict[str, Any],
+    state: RuntimeState,
+    *,
+    attempt_id: str = "",
+    commit: bool = True,
+    pending_commits: Optional[List[PendingWatermarkCommit]] = None,
+) -> Tuple[Dict[str, Any], bool]:
     """Proactively compact above `effective_compact_token_limit` (210K in minimal mode or 92% of context_window)
     using live calibration, nested monotone KV watermarks (`wm1 >= wm2 >= wm3`), and min-yield pinning."""
     if not state.cfg.context_compact or not isinstance(body, dict):
@@ -2318,11 +2974,18 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
     if not isinstance(msgs, list) or len(msgs) <= 9:
         return body, False
 
+    max_eligible = len(msgs) - 8
     tok_limit = state.cfg.effective_compact_token_limit
     hard_limit = state.cfg.effective_compact_hard_overflow_tokens
     est_chars = estimate_prompt_chars(body)
-    fp = conversation_fingerprint(msgs)
+    fp = conversation_fingerprint(msgs, attempt_id=attempt_id)
     prev_wm1, prev_wm2, prev_wm3 = state.compaction_watermarks.get_levels(fp)
+    # Length-regression guard: never apply stale watermarks from a longer trajectory to a shorter attempt!
+    if prev_wm1 > max_eligible:
+        prev_wm1, prev_wm2, prev_wm3 = 0, 0, 0
+
+    structured = bool(state.cfg.compact_structured)
+    delete_only = bool(state.cfg.compact_delete_only)
 
     # Fast path: never compacted and still below effective_compact_token_limit
     if prev_wm1 == 0:
@@ -2342,6 +3005,11 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
             min_yield_chars=min_yield,
             min_clear_chars=over_chars,
             include_tail=near_hard,
+            attempt_id=attempt_id,
+            commit=commit,
+            pending_commits=pending_commits,
+            base_levels=(0, 0, 0),
+            force_hard_overflow=near_hard,
         )
         if freed > 0:
             return compacted, True
@@ -2350,7 +3018,14 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
 
     # Watermarks are already pinned for this conversation: re-apply them deterministically first
     # so turns t+1, t+2, ... send the BIT-EXACT SAME compacted prefix until another >=min_yield block accrues!
-    reused_msgs, freed, _ = _apply_compaction_levels(msgs, prev_wm1, prev_wm2, prev_wm3)
+    reused_msgs, freed, _ = _apply_compaction_levels(
+        msgs,
+        prev_wm1,
+        prev_wm2,
+        prev_wm3,
+        structured=structured,
+        delete_only=delete_only,
+    )
     reused_chars = max(0, est_chars - freed)
     est_toks_after, eff_cpt = state.token_calibration.estimate_tokens(fp, reused_chars)
     if est_toks_after <= tok_limit:
@@ -2375,6 +3050,11 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
         min_yield_chars=min_yield,
         min_clear_chars=over_chars,
         include_tail=near_hard,
+        attempt_id=attempt_id,
+        commit=commit,
+        pending_commits=pending_commits,
+        base_levels=(prev_wm1, prev_wm2, prev_wm3),
+        force_hard_overflow=near_hard,
     )
     if adv_freed > 0:
         return compacted, True
@@ -2421,8 +3101,18 @@ def recover_from_400(
     raw_text: str,
     state: RuntimeState,
     allow_compact: bool = True,
+    *,
+    attempt_id: str = "",
+    commit: bool = True,
+    pending_commits: Optional[List[PendingWatermarkCommit]] = None,
+    orig_body: Optional[Dict[str, Any]] = None,
+    base_levels: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """Recover from HTTP 400 context-window errors: ALWAYS try reply-token clamp FIRST before compaction."""
+    """Recover from HTTP 400 context-window errors: ALWAYS try reply-token clamp FIRST before compaction.
+
+    When compacting, always compacts from immutable `orig_body` (when supplied) so retries never
+    double-compact already-compacted text.
+    """
     if not isinstance(body, dict):
         return None, False
     txt = raw_text or ""
@@ -2444,13 +3134,22 @@ def recover_from_400(
         ctx_win = max_len if max_len else state.cfg.context_window
         eff_ptok = ptok if ptok else ((ctx_win - avail) if avail is not None else 0)
         target_free = max(64000, max(16384, eff_ptok - (ctx_win - 16384)) * 4) if eff_ptok > 0 else 64000
+        compact_src = body
+        if isinstance(orig_body, dict) and isinstance(orig_body.get("messages"), list):
+            compact_src = dict(body)
+            compact_src["messages"] = orig_body["messages"]
         compacted, freed, _ = compact_context(
-            body,
+            compact_src,
             state,
             target_free=target_free,
             allow_second_pass=True,
             min_yield_chars=1,
             include_tail=True,
+            attempt_id=attempt_id,
+            commit=commit,
+            pending_commits=pending_commits,
+            base_levels=base_levels,
+            force_hard_overflow=True,
         )
         if freed > 0:
             return compacted, True
@@ -2776,6 +3475,9 @@ def upstream_stream_collect(
     is_secondary: bool = False,
     cancel_group: Optional[CancelGroup] = None,
     allow_loop_guard: bool = True,
+    attempt_id: str = "",
+    _orig_body: Optional[Dict[str, Any]] = None,
+    _pending_commit: Optional[PendingWatermarkCommit] = None,
     _loop_retry: bool = False,
     _compact_retries: int = 0,
     _0079_retried: bool = False,
@@ -2786,13 +3488,15 @@ def upstream_stream_collect(
     - Real-time `LOOP_GUARD` rumination abort + 1x capability-gated retry,
     - Automatic 0079 fallback & self-learning HTTP 400 effort-enum fallback,
     - Inline `<think>...</think>` streaming fallback when upstream omits `reasoning_content`,
-    - Prefix-preserving Context Compaction & 400 reply-token clamp,
-    - Hollow-stream rejection (returns 502 hollow_stream instead of silent 0-token 200).
+    - Prefix-preserving Context Compaction & 400 reply-token clamp (immutable retries + atomic 200 commit),
+    - Hollow-stream & partial-JSON SSE EOF rejection (never returns HTTP 200 on truncated tool_calls).
     """
     if cancel_group is not None and cancel_group.is_set():
         return 499, {"cancelled": True}
 
-    req_body = dict(body)
+    clean_body = _strip_proxy_meta(body)
+    eff_orig_body = _strip_proxy_meta(_orig_body) if _orig_body is not None else clean_body
+    req_body = dict(clean_body)
     req_body["stream"] = True
     req_body["stream_options"] = {"include_usage": True}
 
@@ -2853,6 +3557,9 @@ def upstream_stream_collect(
                     is_secondary=is_secondary,
                     cancel_group=cancel_group,
                     allow_loop_guard=allow_loop_guard,
+                    attempt_id=attempt_id,
+                    _orig_body=eff_orig_body,
+                    _pending_commit=_pending_commit,
                     _loop_retry=_loop_retry,
                     _compact_retries=_compact_retries,
                     _0079_retried=True,
@@ -2883,14 +3590,29 @@ def upstream_stream_collect(
                         is_secondary=is_secondary,
                         cancel_group=cancel_group,
                         allow_loop_guard=allow_loop_guard,
+                        attempt_id=attempt_id,
+                        _orig_body=eff_orig_body,
+                        _pending_commit=_pending_commit,
                         _loop_retry=_loop_retry,
                         _compact_retries=_compact_retries,
                         _0079_retried=_0079_retried,
                         _effort_retried=True,
                     )
             if status == 400 and _compact_retries < 3:
-                recovered, _ = recover_from_400(req_body, raw_txt, state, allow_compact=(_compact_retries < 2))
+                rec_pending: List[PendingWatermarkCommit] = []
+                recovered, did_rec_compact = recover_from_400(
+                    req_body,
+                    raw_txt,
+                    state,
+                    allow_compact=(_compact_retries < 2),
+                    attempt_id=attempt_id,
+                    commit=False,
+                    pending_commits=rec_pending,
+                    orig_body=eff_orig_body,
+                    base_levels=(_pending_commit.levels if _pending_commit is not None else None),
+                )
                 if recovered is not None:
+                    next_pending = rec_pending[-1] if (did_rec_compact and rec_pending) else _pending_commit
                     return upstream_stream_collect(
                         base_url,
                         path,
@@ -2900,6 +3622,9 @@ def upstream_stream_collect(
                         is_secondary=is_secondary,
                         cancel_group=cancel_group,
                         allow_loop_guard=allow_loop_guard,
+                        attempt_id=attempt_id,
+                        _orig_body=eff_orig_body,
+                        _pending_commit=next_pending,
                         _loop_retry=_loop_retry,
                         _compact_retries=_compact_retries + 1,
                         _0079_retried=_0079_retried,
@@ -2924,8 +3649,9 @@ def upstream_stream_collect(
                 hollow, hreason = _is_hollow_completion(parsed)
                 if hollow:
                     return 502, {"error": {"message": f"dunno proxy: {hreason}", "type": "hollow_stream"}}
+                commit_pending_watermark(state, _pending_commit)
                 if isinstance(parsed, dict):
-                    state.record_prompt_tokens(req_body, parsed.get("usage"))
+                    state.record_prompt_tokens(req_body, parsed.get("usage"), attempt_id=attempt_id)
                 return 200, parsed
 
         cid = None
@@ -2948,6 +3674,8 @@ def upstream_stream_collect(
         tc_map: Dict[int, Dict[str, Any]] = {}
         think_splitter = _ThinkTagStreamSplitter()
         saw_native_reasoning = False
+        saw_done = False
+        malformed_sse_frames = 0
 
         def _append_reasoning_and_check_loop(piece: str) -> bool:
             nonlocal reas_len, last_loop_check, loop_aborted, loop_chars, loop_source
@@ -3018,10 +3746,12 @@ def upstream_stream_collect(
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                saw_done = True
                 break
             try:
                 ev = json.loads(payload)
             except Exception:
+                malformed_sse_frames += 1
                 continue
             if not isinstance(ev, dict):
                 continue
@@ -3145,6 +3875,43 @@ def upstream_stream_collect(
                         "type": "hollow_stream",
                     }
                 }
+            if tc_map:
+                ordered_tcs = [tc_map[k] for k in sorted(tc_map.keys())]
+                if finish_reason is None and not saw_done:
+                    return 502, {
+                        "error": {
+                            "message": (
+                                f"dunno proxy: upstream SSE closed before terminal finish_reason/[DONE] "
+                                f"while streaming tool_calls (malformed_frames={malformed_sse_frames})"
+                            ),
+                            "type": "truncated_tool_call_stream",
+                        }
+                    }
+                for tc_item in ordered_tcs:
+                    tc_fn = tc_item.get("function") or {}
+                    tc_name = str(tc_fn.get("name") or "").strip()
+                    tc_raw_args = tc_fn.get("arguments")
+                    parsed_tc_args, _ = repair_tool_call_json(tc_raw_args)
+                    if (not tc_name) or (parsed_tc_args is None):
+                        return 502, {
+                            "error": {
+                                "message": (
+                                    f"dunno proxy: truncated or unparseable tool_call JSON in upstream SSE "
+                                    f"(name={tc_name!r}, finish_reason={finish_reason}, saw_done={saw_done}, "
+                                    f"malformed_frames={malformed_sse_frames})"
+                                ),
+                                "type": "truncated_tool_call_stream",
+                            }
+                        }
+            elif finish_reason is None and not saw_done and malformed_sse_frames > 0:
+                return 502, {
+                    "error": {
+                        "message": (
+                            f"dunno proxy: upstream SSE ended prematurely with {malformed_sse_frames} malformed frame(s)"
+                        ),
+                        "type": "truncated_sse_stream",
+                    }
+                }
             msg: Dict[str, Any] = {"role": role, "content": "".join(content_parts)}
             if reas_parts:
                 msg["reasoning_content"] = "".join(reas_parts)
@@ -3169,9 +3936,10 @@ def upstream_stream_collect(
                 "model": model,
                 "choices": [choice_out],
             }
+            commit_pending_watermark(state, _pending_commit)
             if usage_obj is not None:
                 out["usage"] = usage_obj
-                state.record_prompt_tokens(req_body, usage_obj)
+                state.record_prompt_tokens(req_body, usage_obj, attempt_id=attempt_id)
             return 200, out
     except Exception as e:
         if cancel_group is not None and cancel_group.is_set():
@@ -3187,10 +3955,22 @@ def upstream_stream_collect(
 
     if sse_error is not None:
         if _compact_retries < 3:
-            recovered, _ = recover_from_400(
-                req_body, json.dumps(sse_error, ensure_ascii=False), state, allow_compact=(_compact_retries < 2)
+            rec_pending_sse: List[PendingWatermarkCommit] = []
+            recovered, did_rec_compact_sse = recover_from_400(
+                req_body,
+                json.dumps(sse_error, ensure_ascii=False),
+                state,
+                allow_compact=(_compact_retries < 2),
+                attempt_id=attempt_id,
+                commit=False,
+                pending_commits=rec_pending_sse,
+                orig_body=eff_orig_body,
+                base_levels=(_pending_commit.levels if _pending_commit is not None else None),
             )
             if recovered is not None:
+                next_pending_sse = (
+                    rec_pending_sse[-1] if (did_rec_compact_sse and rec_pending_sse) else _pending_commit
+                )
                 return upstream_stream_collect(
                     base_url,
                     path,
@@ -3200,6 +3980,9 @@ def upstream_stream_collect(
                     is_secondary=is_secondary,
                     cancel_group=cancel_group,
                     allow_loop_guard=allow_loop_guard,
+                    attempt_id=attempt_id,
+                    _orig_body=eff_orig_body,
+                    _pending_commit=next_pending_sse,
                     _loop_retry=_loop_retry,
                     _compact_retries=_compact_retries + 1,
                     _0079_retried=_0079_retried,
@@ -3260,6 +4043,9 @@ def upstream_stream_collect(
             state,
             is_secondary=is_secondary,
             cancel_group=cancel_group,
+            attempt_id=attempt_id,
+            _orig_body=eff_orig_body,
+            _pending_commit=_pending_commit,
             _loop_retry=True,
             _compact_retries=_compact_retries,
             _0079_retried=_0079_retried,
@@ -5227,6 +6013,9 @@ def _query_agent_candidate(
     cancel_group: Optional[CancelGroup] = None,
     temperature: Optional[float] = None,
     seed: Optional[int] = None,
+    attempt_id: str = "",
+    orig_body: Optional[Dict[str, Any]] = None,
+    pending_commit: Optional[PendingWatermarkCommit] = None,
 ) -> Dict[str, Any]:
     r = dict(req_template)
     if model_override:
@@ -5250,6 +6039,9 @@ def _query_agent_candidate(
         state,
         is_secondary=is_secondary,
         cancel_group=cancel_group,
+        attempt_id=attempt_id,
+        _orig_body=orig_body,
+        _pending_commit=pending_commit,
     )
     if code in (400, 422) and r.get("logprobs") and "logprob" in str(j).lower() and not caller_want_logprobs:
         state.mark_logprobs_unsupported()
@@ -5262,6 +6054,9 @@ def _query_agent_candidate(
             state,
             is_secondary=is_secondary,
             cancel_group=cancel_group,
+            attempt_id=attempt_id,
+            _orig_body=orig_body,
+            _pending_commit=pending_commit,
         )
     if code != 200:
         return {"code": code, "j": j, "source": source_name, "is_secondary": is_secondary}
@@ -6703,6 +7498,7 @@ def run_presubmit_audit_gate(
     base_model: str,
     state: RuntimeState,
     meta_out: Optional[Dict[str, Any]] = None,
+    attempt_id: str = "",
 ) -> Tuple[Dict[str, Any], str]:
     """Tier 3 Pre-Submit Adversarial Spec-vs-Diff Critique & Audit Gate.
 
@@ -6717,7 +7513,7 @@ def run_presubmit_audit_gate(
 
     state.metrics.inc_map("tier_counts", "tier3", 1)
     messages = body.get("messages") or []
-    fp = conversation_fingerprint(messages)
+    fp = conversation_fingerprint(messages, attempt_id=attempt_id)
     prior_intercepts = state.intercepts.get(fp)
     eff_hard_max = (
         0
@@ -6964,6 +7760,9 @@ def _run_tier2_consensus_5090(
     caller_want_logprobs: bool,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
+    orig_body: Optional[Dict[str, Any]] = None,
+    pending_commit: Optional[PendingWatermarkCommit] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """Shared-KV N=3 parallel consensus with Quorum-2 Early Cancel (5090 & single-backend 6000)."""
     cfg = state.cfg
@@ -7006,6 +7805,9 @@ def _run_tier2_consensus_5090(
                 cancel_group=cg,
                 temperature=temp,
                 seed=seed,
+                attempt_id=attempt_id,
+                orig_body=orig_body,
+                pending_commit=pending_commit,
             )
         except Exception as e:
             res = {"code": 502, "source": cfg.backend_name, "j": {"error": {"message": f"worker error: {e}"}}}
@@ -7049,6 +7851,9 @@ def _run_tier2_consensus_6000_dual(
     caller_want_logprobs: bool,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
+    orig_body: Optional[Dict[str, Any]] = None,
+    pending_commit: Optional[PendingWatermarkCommit] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Heterogeneous Dual-Checkpoint A+B -> fast-commit on agreement (N=2) -> A2 (N=3 Q2) -> +B2 (N=4)."""
     cfg = state.cfg
@@ -7071,6 +7876,9 @@ def _run_tier2_consensus_6000_dual(
             caller_want_logprobs=caller_want_logprobs,
             temperature=temps[0],
             seed=(uuid.uuid4().int & 0x7FFFFFFF) or 2,
+            attempt_id=attempt_id,
+            orig_body=orig_body,
+            pending_commit=pending_commit,
         )
         if c_b.get("code") == 200:
             cands.append(c_b)
@@ -7090,6 +7898,9 @@ def _run_tier2_consensus_6000_dual(
                 caller_want_logprobs=caller_want_logprobs,
                 temperature=temps[0],
                 seed=(uuid.uuid4().int & 0x7FFFFFFF) or 1,
+                attempt_id=attempt_id,
+                orig_body=orig_body,
+                pending_commit=pending_commit,
             )
             fb = ex.submit(
                 _query_agent_candidate,
@@ -7105,6 +7916,9 @@ def _run_tier2_consensus_6000_dual(
                 caller_want_logprobs=caller_want_logprobs,
                 temperature=temps[0],
                 seed=(uuid.uuid4().int & 0x7FFFFFFF) or 2,
+                attempt_id=attempt_id,
+                orig_body=orig_body,
+                pending_commit=pending_commit,
             )
             ca, cb = fa.result(), fb.result()
             if ca.get("code") == 200:
@@ -7140,6 +7954,9 @@ def _run_tier2_consensus_6000_dual(
         caller_want_logprobs=caller_want_logprobs,
         temperature=temps[1 % len(temps)],
         seed=(uuid.uuid4().int & 0x7FFFFFFF) or 3,
+        attempt_id=attempt_id,
+        orig_body=orig_body,
+        pending_commit=pending_commit,
     )
     if c_a2.get("code") == 200:
         cands.append(c_a2)
@@ -7167,6 +7984,9 @@ def _run_tier2_consensus_6000_dual(
         caller_want_logprobs=caller_want_logprobs,
         temperature=temps[2 % len(temps)],
         seed=(uuid.uuid4().int & 0x7FFFFFFF) or 4,
+        attempt_id=attempt_id,
+        orig_body=orig_body,
+        pending_commit=pending_commit,
     )
     if c_b2.get("code") == 200:
         cands.append(c_b2)
@@ -7182,6 +8002,9 @@ def _run_stuck_anti_repeat_escape(
     caller_want_logprobs: bool,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
+    orig_body: Optional[Dict[str, Any]] = None,
+    pending_commit: Optional[PendingWatermarkCommit] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], str, str]:
     """Anti-mode loop-escape for stuck/poll/wrapup routes (NEVER runs majority-vote Quorum-2).
 
@@ -7206,6 +8029,9 @@ def _run_stuck_anti_repeat_escape(
         output_format=output_format,
         tools_required=tools_required,
         caller_want_logprobs=caller_want_logprobs,
+        attempt_id=attempt_id,
+        orig_body=orig_body,
+        pending_commit=pending_commit,
     )
     if c1["code"] != 200 and cfg.has_dual_checkpoint and _is_transient_failure(c1["code"], c1["j"]):
         state.metrics.inc("backend_failovers", 1)
@@ -7220,6 +8046,9 @@ def _run_stuck_anti_repeat_escape(
             output_format=output_format,
             tools_required=tools_required,
             caller_want_logprobs=caller_want_logprobs,
+            attempt_id=attempt_id,
+            orig_body=orig_body,
+            pending_commit=pending_commit,
         )
     if c1["code"] != 200:
         return [], None, f"tier2:{signals.reason}:single_failed", "failed"
@@ -7271,6 +8100,9 @@ def _run_stuck_anti_repeat_escape(
                 cancel_group=cg,
                 temperature=escape_temp,
                 seed=seed,
+                attempt_id=attempt_id,
+                orig_body=orig_body,
+                pending_commit=pending_commit,
             )
         except Exception as e:
             res = {"code": 502, "source": cfg.backend_name, "j": {"error": {"message": f"escape worker error: {e}"}}}
@@ -7337,6 +8169,7 @@ def handle_agent_request(
     output_format: str,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
     """Unified 4-Tier Agentic Turn Router & Consensus Orchestrator."""
     t0 = time.time()
@@ -7352,7 +8185,12 @@ def handle_agent_request(
 
     req_base = dict(body, model=base_model, stream=False)
     req_base.pop("stream_options", None)
-    req_base, _ = maybe_compact_proactive(req_base, state)
+    orig_req_base = dict(req_base)
+    pending_commits: List[PendingWatermarkCommit] = []
+    req_base, _ = maybe_compact_proactive(
+        req_base, state, attempt_id=attempt_id, commit=False, pending_commits=pending_commits
+    )
+    pending_commit = pending_commits[-1] if pending_commits else None
     floor_val, floor_reason, is_post_error = compute_adaptive_floor(signals, signals.tier, cfg)
     req_eff = apply_kv_safe_effort(req_base, signals.tier, state, signals=signals)
     final_req_eff = req_eff
@@ -7389,6 +8227,9 @@ def handle_agent_request(
             output_format=output_format,
             tools_required=tools_required,
             caller_want_logprobs=caller_want_logprobs,
+            attempt_id=attempt_id,
+            orig_body=orig_req_base,
+            pending_commit=pending_commit,
         )
         # Failover to secondary if primary returned 5xx/connection error in dual mode
         if c1["code"] != 200 and cfg.has_dual_checkpoint and _is_transient_failure(c1["code"], c1["j"]):
@@ -7404,6 +8245,9 @@ def handle_agent_request(
                 output_format=output_format,
                 tools_required=tools_required,
                 caller_want_logprobs=caller_want_logprobs,
+                attempt_id=attempt_id,
+                orig_body=orig_req_base,
+                pending_commit=pending_commit,
             )
         if c1["code"] != 200:
             return c1["code"], c1["j"]
@@ -7476,6 +8320,9 @@ def handle_agent_request(
                         caller_want_logprobs=caller_want_logprobs,
                         auth=auth,
                         state=state,
+                        attempt_id=attempt_id,
+                        orig_body=orig_req_base,
+                        pending_commit=pending_commit,
                     )
                     route_tag = f"tier1_escalated:{esc_reason}:{dtag}"
                 else:
@@ -7488,6 +8335,9 @@ def handle_agent_request(
                         caller_want_logprobs=caller_want_logprobs,
                         auth=auth,
                         state=state,
+                        attempt_id=attempt_id,
+                        orig_body=orig_req_base,
+                        pending_commit=pending_commit,
                     )
                     route_tag = f"tier1_escalated:{esc_reason}:{'q2' if qcancel else 'n3'}"
             else:
@@ -7507,6 +8357,9 @@ def handle_agent_request(
                 caller_want_logprobs=caller_want_logprobs,
                 auth=auth,
                 state=state,
+                attempt_id=attempt_id,
+                orig_body=orig_req_base,
+                pending_commit=pending_commit,
             )
             if not cands or preselected_winner is None:
                 return 502, {"error": {"message": "dunno proxy: stuck anti-repeat escape candidate failed"}}
@@ -7522,6 +8375,9 @@ def handle_agent_request(
                 caller_want_logprobs=caller_want_logprobs,
                 auth=auth,
                 state=state,
+                attempt_id=attempt_id,
+                orig_body=orig_req_base,
+                pending_commit=pending_commit,
             )
             route_tag = f"tier2:{signals.reason}:{dtag}"
         else:
@@ -7536,6 +8392,9 @@ def handle_agent_request(
                 caller_want_logprobs=caller_want_logprobs,
                 auth=auth,
                 state=state,
+                attempt_id=attempt_id,
+                orig_body=orig_req_base,
+                pending_commit=pending_commit,
             )
             route_tag = f"tier2:{signals.reason}:{'q2' if qcancel else 'n3'}"
 
@@ -7625,6 +8484,7 @@ def handle_agent_request(
             base_model=base_model,
             state=state,
             meta_out=audit_meta,
+            attempt_id=attempt_id,
         )
 
     out = json.loads(json.dumps(final_j))
@@ -7767,6 +8627,9 @@ def _query_nontool_candidate(
     use_py: bool = False,
     cancel_group: Optional[CancelGroup] = None,
     seed: Optional[int] = None,
+    attempt_id: str = "",
+    orig_body: Optional[Dict[str, Any]] = None,
+    pending_commit: Optional[PendingWatermarkCommit] = None,
 ) -> Dict[str, Any]:
     msgs = _inject_py_system(req_template.get("messages") or []) if use_py else json.loads(json.dumps(req_template.get("messages") or []))
     max_turns = state.cfg.nontool_py_max_turns if use_py else 1
@@ -7807,14 +8670,34 @@ def _query_nontool_candidate(
         else:
             r.pop("logprobs", None)
 
+        turn_orig = orig_body if turn == 1 else None
+        turn_pending = pending_commit if turn == 1 else None
         code, j = upstream_stream_collect(
-            base_url, "/v1/chat/completions", r, auth, state, is_secondary=is_secondary, cancel_group=cancel_group
+            base_url,
+            "/v1/chat/completions",
+            r,
+            auth,
+            state,
+            is_secondary=is_secondary,
+            cancel_group=cancel_group,
+            attempt_id=attempt_id,
+            _orig_body=turn_orig,
+            _pending_commit=turn_pending,
         )
         if code in (400, 422) and r.get("logprobs") and "logprob" in str(j).lower() and not caller_want_logprobs:
             state.mark_logprobs_unsupported()
             r.pop("logprobs", None)
             code, j = upstream_stream_collect(
-                base_url, "/v1/chat/completions", r, auth, state, is_secondary=is_secondary, cancel_group=cancel_group
+                base_url,
+                "/v1/chat/completions",
+                r,
+                auth,
+                state,
+                is_secondary=is_secondary,
+                cancel_group=cancel_group,
+                attempt_id=attempt_id,
+                _orig_body=turn_orig,
+                _pending_commit=turn_pending,
             )
         if code != 200:
             return {"code": code, "j": j, "source": source_name, "is_secondary": is_secondary}
@@ -7976,6 +8859,7 @@ def handle_nontool_request(
     base_model: str,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
     """Non-Tool / General Chat & Reasoning Handler (auto effort + Dual-Gated v2 + run_python escape hatch)."""
     t0 = time.time()
@@ -7985,7 +8869,12 @@ def handle_nontool_request(
 
     req_base = dict(body, model=base_model, stream=False)
     req_base.pop("stream_options", None)
-    req_base, _ = maybe_compact_proactive(req_base, state)
+    orig_req_base = dict(req_base)
+    pending_commits: List[PendingWatermarkCommit] = []
+    req_base, _ = maybe_compact_proactive(
+        req_base, state, attempt_id=attempt_id, commit=False, pending_commits=pending_commits
+    )
+    pending_commit = pending_commits[-1] if pending_commits else None
 
     raw_chars = len(text_of(req_base.get("messages") or []))
     is_longctx = raw_chars >= cfg.nontool_longctx_chars
@@ -8039,6 +8928,9 @@ def handle_nontool_request(
         state=state,
         caller_want_logprobs=caller_want_logprobs,
         use_py=use_py,
+        attempt_id=attempt_id,
+        orig_body=orig_req_base,
+        pending_commit=pending_commit,
     )
     if c1["code"] != 200 and cfg.has_dual_checkpoint and _is_transient_failure(c1["code"], c1["j"]):
         state.metrics.inc("backend_failovers", 1)
@@ -8052,6 +8944,9 @@ def handle_nontool_request(
             state=state,
             caller_want_logprobs=caller_want_logprobs,
             use_py=use_py,
+            attempt_id=attempt_id,
+            orig_body=orig_req_base,
+            pending_commit=pending_commit,
         )
     if c1["code"] != 200:
         return c1["code"], c1["j"]
@@ -8277,11 +9172,50 @@ def handle_nontool_request(
 # Single-Stream Direct Fallback & Resilient Wrapper
 # ---------------------------------------------------------------------------
 
+def _apply_small_cap_think_guard(
+    req: Dict[str, Any],
+    caps: BackendCapabilities,
+    cfg: DunnoProxyConfig,
+) -> Optional[int]:
+    """Protect small-cap callers (`0 < max_tokens < 1024`) from empty `finish_reason=length` answers.
+
+    On thinking models where engine `autoThinkLanding` returns null for `max_tokens < 1024`,
+    reserves answer room via `thinking_budget` when caller did not explicitly supply one:
+      - `192 <= mt < 1024`: `max(32, min(int(mt * 0.45), mt - 128))`
+      - `1 <= mt < 192`:    `max(0, min(mt - 1, max(16, mt // 4)))`
+      - `mt >= 1024`:       untouched!
+    """
+    if not cfg.small_cap_think_guard or not caps.supports_thinking_budget:
+        return None
+    if req.get("thinking_budget") is not None:
+        return None
+    raw_eff = str(req.get("reasoning_effort") or "").strip().lower()
+    if raw_eff == "none":
+        return None
+    raw_mt = req.get("max_completion_tokens")
+    if raw_mt is None:
+        raw_mt = req.get("max_tokens")
+    if isinstance(raw_mt, bool) or not isinstance(raw_mt, (int, float)):
+        return None
+    mt = int(raw_mt)
+    if mt <= 0 or mt >= 1024:
+        return None
+    if mt >= 192:
+        tb = max(32, min(int(mt * 0.45), mt - 128))
+    else:
+        tb = max(0, min(mt - 1, max(16, mt // 4)))
+    if tb > 0:
+        req["thinking_budget"] = tb
+        return tb
+    return None
+
+
 def handle_minimal_request(
     body: Dict[str, Any],
     base_model: str,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
     """Minimal-mode pass-through: ONLY 210K quantized context compaction + KV-invariant effort + telemetry.
 
@@ -8293,14 +9227,19 @@ def handle_minimal_request(
     cfg = state.cfg
     state.metrics.inc("minimal_mode_requests", 1)
 
-    req = dict(body)
+    req = dict(_strip_proxy_meta(body))
     req["model"] = cfg.backend_model or base_model
     req.pop("stream_options", None)
     caps = state.ensure_capabilities(str(req.get("model") or ""))
-    req, did_compact = maybe_compact_proactive(req, state)
+    orig_req = dict(req)
+    pending_commits: List[PendingWatermarkCommit] = []
+    req, did_compact = maybe_compact_proactive(
+        req, state, attempt_id=attempt_id, commit=False, pending_commits=pending_commits
+    )
+    pending_commit = pending_commits[-1] if pending_commits else None
 
     # KV-invariant effort handling: NEVER inject reasoning_effort='max', adaptive_min_budget,
-    # thinking_budget, min_p, or logprobs; only translate 'auto' on non-0079 engines.
+    # min_p, or logprobs; only translate 'auto' on non-0079 engines (and protect small-cap <1024 callers).
     raw_eff = str(req.get("reasoning_effort") or "").strip().lower()
     if not caps.has_0079 and raw_eff in AUTO_EFFORTS:
         fb_eff = caps.resolve_effort("direct_auto_fallback")
@@ -8318,6 +9257,8 @@ def handle_minimal_request(
         else:
             req.pop("reasoning_effort", None)
 
+    _apply_small_cap_think_guard(req, caps, cfg)
+
     # Guard against silent Block Verification disablement when caller explicitly passes min_p>0 or top_p<1
     _guard_bv_sampling(req, cfg)
 
@@ -8330,11 +9271,15 @@ def handle_minimal_request(
         state,
         is_secondary=False,
         allow_loop_guard=False,
+        attempt_id=attempt_id,
+        _orig_body=orig_req,
+        _pending_commit=pending_commit,
     )
     if code != 200 and cfg.has_dual_checkpoint and _is_transient_failure(code, j):
         state.metrics.inc("backend_failovers", 1)
         winner_src = cfg.secondary_backend_name
         req_b = dict(req, model=cfg.secondary_backend_model or base_model)
+        orig_req_b = dict(orig_req, model=cfg.secondary_backend_model or base_model)
         code, j = upstream_stream_collect(
             cfg.secondary_backend,
             "/v1/chat/completions",
@@ -8343,6 +9288,9 @@ def handle_minimal_request(
             state,
             is_secondary=True,
             allow_loop_guard=False,
+            attempt_id=attempt_id,
+            _orig_body=orig_req_b,
+            _pending_commit=pending_commit,
         )
     if code != 200:
         return code, j
@@ -8378,6 +9326,7 @@ def handle_minimal_request(
         "audit": "disabled",
         "compacted": bool(did_compact),
         "compact_token_limit": cfg.effective_compact_token_limit,
+        "seed_forwarded": bool(req.get("seed") is not None),
         "n_samples": 1,
         "winner_source": winner_src,
         "wall_s": round(time.time() - t0, 3),
@@ -8390,13 +9339,18 @@ def single_stream_direct_fallback(
     base_model: str,
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
     caps = state.ensure_capabilities(base_model)
-    req = dict(body)
+    req = dict(_strip_proxy_meta(body))
     req["model"] = state.cfg.backend_model or base_model
     req.pop("stream_options", None)
-    req.pop("seed", None)
-    req, _ = maybe_compact_proactive(req, state)
+    orig_req = dict(req)
+    pending_commits: List[PendingWatermarkCommit] = []
+    req, _ = maybe_compact_proactive(
+        req, state, attempt_id=attempt_id, commit=False, pending_commits=pending_commits
+    )
+    pending_commit = pending_commits[-1] if pending_commits else None
     raw_eff = str(req.get("reasoning_effort") or "").strip().lower()
     if not caps.has_0079 and raw_eff in AUTO_EFFORTS:
         fb_eff = caps.resolve_effort("direct_auto_fallback")
@@ -8413,17 +9367,42 @@ def single_stream_direct_fallback(
             req["reasoning_effort"] = remapped
         else:
             req.pop("reasoning_effort", None)
-    code, j = upstream_stream_collect(state.cfg.backend, "/v1/chat/completions", req, auth, state, is_secondary=False)
+    _apply_small_cap_think_guard(req, caps, state.cfg)
+    code, j = upstream_stream_collect(
+        state.cfg.backend,
+        "/v1/chat/completions",
+        req,
+        auth,
+        state,
+        is_secondary=False,
+        attempt_id=attempt_id,
+        _orig_body=orig_req,
+        _pending_commit=pending_commit,
+    )
     if code != 200 and state.cfg.has_dual_checkpoint and _is_transient_failure(code, j):
         state.metrics.inc("backend_failovers", 1)
         req_b = dict(req, model=state.cfg.secondary_backend_model or base_model)
-        code, j = upstream_stream_collect(state.cfg.secondary_backend, "/v1/chat/completions", req_b, auth, state, is_secondary=True)
+        orig_req_b = dict(orig_req, model=state.cfg.secondary_backend_model or base_model)
+        code, j = upstream_stream_collect(
+            state.cfg.secondary_backend,
+            "/v1/chat/completions",
+            req_b,
+            auth,
+            state,
+            is_secondary=True,
+            attempt_id=attempt_id,
+            _orig_body=orig_req_b,
+            _pending_commit=pending_commit,
+        )
     if code == 200:
         hollow, hreason = _is_hollow_completion(j)
         if hollow:
             return 502, {"error": {"message": f"dunno proxy: direct fallback {hreason}", "type": "hollow_stream"}}
         j = dict(j)
         j["model"] = body.get("model", base_model)
+        meta = dict(j.get("dunno_meta")) if isinstance(j.get("dunno_meta"), dict) else {}
+        meta["seed_forwarded"] = bool(req.get("seed") is not None)
+        j["dunno_meta"] = meta
     return code, j
 
 
@@ -8431,9 +9410,12 @@ def run_chat_resilient(
     body: Dict[str, Any],
     auth: str,
     state: RuntimeState,
+    attempt_id: str = "",
 ) -> Tuple[int, Dict[str, Any]]:
     """Top-level resilient chat dispatcher: never returns HTTP 500 if backend is reachable."""
     state.metrics.inc("total_requests", 1)
+    eff_attempt_id = _sanitize_attempt_id(attempt_id) or _extract_attempt_id(None, body)
+    body = _strip_proxy_meta(body)
     body, _ = canonicalize_request(body)
     req_model = str(body.get("model") or "")
     base_model, suffix = _base_model_name(req_model)
@@ -8441,18 +9423,18 @@ def run_chat_resilient(
 
     if suffix == _DIRECT_SUFFIX:
         state.metrics.inc("passthrough_requests", 1)
-        code, j = single_stream_direct_fallback(body, base_model, auth, state)
+        code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id)
         if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j):
             state.metrics.inc("hollow_retries", 1)
-            code, j = single_stream_direct_fallback(body, base_model, auth, state)
+            code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id)
         return code, j
 
     if state.cfg.proxy_minimal_mode:
         try:
-            code, j = handle_minimal_request(body, base_model, auth, state)
+            code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id)
             if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j):
                 state.metrics.inc("hollow_retries", 1)
-                code, j = handle_minimal_request(body, base_model, auth, state)
+                code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id)
         except Exception as e:
             state.log(f"internal minimal proxy exception ({type(e).__name__}: {e})")
             code, j = 500, {"error": {"message": f"dunno proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
@@ -8462,9 +9444,9 @@ def run_chat_resilient(
 
     try:
         if agent_flag:
-            code, j = handle_agent_request(body, base_model, out_fmt, auth, state)
+            code, j = handle_agent_request(body, base_model, out_fmt, auth, state, attempt_id=eff_attempt_id)
         else:
-            code, j = handle_nontool_request(body, base_model, auth, state)
+            code, j = handle_nontool_request(body, base_model, auth, state, attempt_id=eff_attempt_id)
     except Exception as e:
         state.log(f"internal proxy exception ({type(e).__name__}: {e}) -> direct fallback")
         code, j = 500, {"error": {"message": f"dunno proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
@@ -8479,7 +9461,7 @@ def run_chat_resilient(
         state.metrics.inc("hollow_retries", 1)
         state.metrics.inc("direct_fallbacks", 1)
         state.log(f"transient/proxy failure (code={code}: {_err_summary(j, 120)}) -> 1x direct fallback")
-        r_code, r_j = single_stream_direct_fallback(body, base_model, auth, state)
+        r_code, r_j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id)
         if r_code == 200:
             r_hollow, _ = _is_hollow_completion(r_j)
             if not r_hollow:
@@ -8566,6 +9548,9 @@ def make_handler_class(state: RuntimeState):
                         "presubmit_spec_critique": state.cfg.presubmit_spec_critique,
                         "context_compact_token_limit": state.cfg.effective_compact_token_limit,
                         "context_compact_min_yield_chars": state.cfg.context_compact_min_yield_chars,
+                        "compact_structured": state.cfg.compact_structured,
+                        "compact_delete_only": state.cfg.compact_delete_only,
+                        "small_cap_think_guard": state.cfg.small_cap_think_guard,
                         "thinking_min_p": state.cfg.thinking_min_p,
                         "min_p_bv_guard": state.cfg.min_p_bv_guard,
                         "bv_safe_top_k": state.cfg.bv_safe_top_k,
@@ -8614,8 +9599,10 @@ def make_handler_class(state: RuntimeState):
                 return self.send_json(400, {"error": {"message": "Request body must be a JSON object"}})
 
             auth = self.headers.get("Authorization") or ""
+            attempt_id = _extract_attempt_id(self.headers, body)
+            body = _strip_proxy_meta(body)
             if not body.get("stream"):
-                code, j = run_chat_resilient(body, auth, state)
+                code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
                 return self.send_json(code, j)
 
             # SSE streaming client path with keepalive timer
@@ -8675,7 +9662,7 @@ def make_handler_class(state: RuntimeState):
                             return
 
             threading.Thread(target=tick, daemon=True).start()
-            code, j = run_chat_resilient(body, auth, state)
+            code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
             stop_tick.set()
 
             if code != 200:

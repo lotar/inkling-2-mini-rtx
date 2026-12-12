@@ -1,125 +1,5 @@
-From 031f6e7336da69e22e295d6913336c49b240301a Mon Sep 17 00:00:00 2001
-From: DUNNO Engine Builder <dunno@local>
-Date: Fri, 11 Dec 2026 12:53:57 +0100
-Subject: [PATCH] feat/dunno-metal-rebrand: rebrand Metal engine to DUNNO
- Engine (based on TensorFold)
-
-- Build primary binary as dunno (compat symlink tensorfold-native -> dunno)
-- Add dunnoEnvBridge() in zig/src/server/dunno_env.zig (invoked before cli.parse & environment.validate)
-  so DUNNO_* env vars take precedence while preserving legacy TF_* / TENSORFOLD_* fallback
-- Expose /health fields: engine=dunno, brand=DUNNO Engine,
-  full_name=Deep Unified Neural Network Optimizer, based_on=tensorfold
-- Rebrand HTTP headers (Server: DUNNO-Engine, User-Agent: DUNNO-native), /v1/models owned_by=dunno,
-  log prefix [dunno], Prometheus prefix dunno:, dashboard.html, default cache dir ~/.cache/dunno,
-  MCP serverInfo.name=dunno, and JSON telemetry key tensorfold -> dunno (with lockstep unit tests)
-- Preserve all binary/checkpoint format magic bytes and upstream TensorFold notices/licenses
----
- build.zig                                     |   2 +-
- packaging/grafana/tensorfold-engine.json      |  54 +++---
- zig/build/cuda.zig                            |   6 +-
- zig/build/metal_server.zig                    |   8 +-
- zig/build/release_paths_step.zig              |   8 +-
- zig/build/server.zig                          |   2 +-
- zig/build/xpu.zig                             |   4 +-
- zig/src/core/lanes/cost_cache.zig             |   2 +-
- zig/src/core/lanes/recall_store.zig           |   2 +-
- zig/src/core/prompt_imprint.zig               |   2 +-
- zig/src/core/rows_store.zig                   |   2 +-
- .../families/deepseek_v41/draft/calib_env.zig |   2 +-
- .../qwen3_5/cuda_draft_quant_cache.zig        |   2 +-
- zig/src/native/qwen27_myelin.zig              |   2 +-
- zig/src/native/xstart_probe_cache.zig         |   2 +-
- zig/src/server/auth.zig                       |   4 +-
- zig/src/server/benchmark_cli_test.zig         |   2 +-
- zig/src/server/benchmark_log.zig              |   2 +-
- zig/src/server/benchmark_server.zig           |   4 +-
- zig/src/server/benchmark_server_log_test.zig  |   2 +-
- zig/src/server/benchmark_server_test.zig      |  10 +-
- zig/src/server/benchmark_sse.zig              |   2 +-
- zig/src/server/cache_why_test.zig             |  12 +-
- zig/src/server/chat_cli_test.zig              |   2 +-
- zig/src/server/choices_test.zig               |  16 +-
- zig/src/server/cli_test.zig                   |   2 +-
- zig/src/server/compact_test.zig               |   4 +-
- zig/src/server/confidential_output_test.zig   |   6 +-
- zig/src/server/dashboard.html                 |   9 +-
- zig/src/server/device/report.zig              |   4 +-
- zig/src/server/device/report_test.zig         |  18 +-
- zig/src/server/done_times_test.zig            |   6 +-
- zig/src/server/drafter_test.zig               |   4 +-
- zig/src/server/dunno_env.zig                  | 167 ++++++++++++++++++
- zig/src/server/grafana_dashboard_test.zig     |  14 +-
- zig/src/server/hf_eos_http_test.zig           |   8 +-
- zig/src/server/http_conn.zig                  |   2 +-
- zig/src/server/inkling2_call_ids_test.zig     |   2 +-
- zig/src/server/inkling2_chat_test.zig         |   6 +-
- zig/src/server/lane_stall_test.zig            |   2 +-
- zig/src/server/late_system_retained_test.zig  |  10 +-
- zig/src/server/live.zig                       |   6 +-
- zig/src/server/load_metrics.zig               |   2 +-
- zig/src/server/load_metrics_test.zig          |  44 ++---
- zig/src/server/log.zig                        |  16 +-
- zig/src/server/log_test.zig                   |   8 +-
- zig/src/server/logprob_parts_test.zig         |   6 +-
- zig/src/server/logprobs_test.zig              |   2 +-
- zig/src/server/loop_stop_test.zig             |   8 +-
- zig/src/server/main.zig                       |  34 ++--
- zig/src/server/mcp.zig                        |   2 +-
- zig/src/server/mcp_rpc_test.zig               |   4 +-
- zig/src/server/mcp_serve_test.zig             |   2 +-
- zig/src/server/media_fetch.zig                |   4 +-
- zig/src/server/metrics.zig                    |  82 ++++-----
- zig/src/server/model_switch.zig               |   6 +-
- zig/src/server/model_switch_http_test.zig     |   2 +-
- .../server/model_switch_review_http_test.zig  |   2 +-
- zig/src/server/ollama.zig                     |   2 +-
- zig/src/server/ollama_e2e_test.zig            |   2 +-
- zig/src/server/ollama_test.zig                |   4 +-
- .../server/open_connections_route_test.zig    |  10 +-
- zig/src/server/openai.zig                     |   2 +-
- zig/src/server/pair_health_test.zig           |   4 +-
- zig/src/server/peer_metrics.zig               |   2 +-
- zig/src/server/prefill_test.zig               |   2 +-
- zig/src/server/prompt_list.zig                |   6 +-
- zig/src/server/prompt_list_test.zig           |   6 +-
- zig/src/server/prompt_progress.zig            |   2 +-
- zig/src/server/prompt_progress_test.zig       |   2 +-
- zig/src/server/reasoning_recovered_test.zig   |   4 +-
- zig/src/server/reply_gpu_seconds_test.zig     |   6 +-
- .../server/request_admission_http_test.zig    |  10 +-
- zig/src/server/request_deadline_http_test.zig |   2 +-
- zig/src/server/request_id_test.zig            |   8 +-
- zig/src/server/request_journal_test.zig       |   2 +-
- zig/src/server/request_trace.zig              |   2 +-
- zig/src/server/responses.zig                  |   6 +-
- zig/src/server/responses_background_test.zig  |   4 +-
- zig/src/server/responses_ws_client_test.zig   |   2 +-
- zig/src/server/responses_ws_test.zig          |   8 +-
- zig/src/server/root.zig                       |   1 +
- zig/src/server/router/listing.zig             |   2 +-
- zig/src/server/router/test_child.zig          |   2 +-
- zig/src/server/server.zig                     |   2 +-
- zig/src/server/spark_wire.zig                 |   2 +-
- zig/src/server/spark_wire_test.zig            |   8 +-
- zig/src/server/speech_unmeasured_test.zig     |   2 +-
- zig/src/server/start_cli_containment_test.zig |   2 +-
- zig/src/server/start_cli_test.zig             |   2 +-
- zig/src/server/startup_receipt.zig            |   2 +-
- zig/src/server/status_models.zig              |   2 +-
- zig/src/server/status_routes.zig              |   4 +
- zig/src/server/stream_memory_wire_test.zig    |   2 +-
- zig/src/server/stream_preflight_test.zig      |   2 +-
- zig/src/server/thinking_request_test.zig      |   8 +-
- zig/src/server/token_stream_test.zig          |   6 +-
- zig/src/server/tool_glm_commit_test.zig       |   2 +-
- zig/src/server/tool_prose_code_http_test.zig  |   4 +-
- zig/src/server/wait_reason_ledger_test.zig    |   2 +-
- zig/src/server/witness_reply_test.zig         |   2 +-
- 101 files changed, 491 insertions(+), 316 deletions(-)
- create mode 100644 zig/src/server/dunno_env.zig
-
 diff --git a/build.zig b/build.zig
-index c0bc2d114..a79c3aab1 100644
+index 753aceafa..b573f8c4a 100644
 --- a/build.zig
 +++ b/build.zig
 @@ -25,7 +25,7 @@ const sys_build = @import("zig/build/sys.zig");
@@ -347,10 +227,10 @@ index a037120f7..81e0b587b 100644
          "type": "query"
        }
 diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
-index 09ec8a687..32cb82051 100644
+index 25abc6e03..d1201c156 100644
 --- a/zig/build/cuda.zig
 +++ b/zig/build/cuda.zig
-@@ -254,13 +254,13 @@ pub fn checkpointCli(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+@@ -256,13 +256,13 @@ pub fn checkpointCli(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
      return cli;
  }
  
@@ -366,7 +246,7 @@ index 09ec8a687..32cb82051 100644
          .root_source_file = b.path("zig/src/server/main.zig"),
          .target = target,
          .optimize = http_opt,
-@@ -276,7 +276,7 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+@@ -278,7 +278,7 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
      // before the install step, which decides then whether a .pdb comes with the executable
      exe.root_module.strip = strip;
      const install = b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "native/bin" } } });
@@ -376,7 +256,7 @@ index 09ec8a687..32cb82051 100644
  }
  /// CPU tests for the CUDA runtime, shared core, lanes and CUDA family, on any host.
 diff --git a/zig/build/metal_server.zig b/zig/build/metal_server.zig
-index f465938c3..349a7e16c 100644
+index cba67a032..4e9141f53 100644
 --- a/zig/build/metal_server.zig
 +++ b/zig/build/metal_server.zig
 @@ -1,4 +1,4 @@
@@ -394,7 +274,7 @@ index f465938c3..349a7e16c 100644
          .root_source_file = b.path("zig/src/server/main.zig"),
          .target = target,
          .optimize = .ReleaseSafe,
-@@ -24,11 +24,11 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+@@ -26,11 +26,11 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
          return exe;
      }
      const install = b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "native/bin" } } });
@@ -449,10 +329,10 @@ index bf053288d..0c5580dfa 100644
      const tree_pass = privacy.directory(b, tool, clean_tree.getDirectory()).cast(std.Build.Step.Run).?;
      tree_pass.setName("check-release-paths passes a clean nested release tree");
 diff --git a/zig/build/server.zig b/zig/build/server.zig
-index 566425711..b6b9f6d64 100644
+index 670219f08..b66b257ee 100644
 --- a/zig/build/server.zig
 +++ b/zig/build/server.zig
-@@ -328,7 +328,7 @@ pub fn cpuArtefacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
+@@ -331,7 +331,7 @@ pub fn cpuArtefacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
  
      // the engine-less CLI: main.zig over the none engines, the checkpoint subcommands' own module included
      const cli = @import("cuda.zig").checkpointCli(b, target, optimize, null, none, core);
@@ -462,10 +342,10 @@ index 566425711..b6b9f6d64 100644
          .target = target,
          .optimize = optimize,
 diff --git a/zig/build/xpu.zig b/zig/build/xpu.zig
-index 6f3e50583..d1bb500e1 100644
+index b80271ad8..4e11bee35 100644
 --- a/zig/build/xpu.zig
 +++ b/zig/build/xpu.zig
-@@ -282,7 +282,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+@@ -284,7 +284,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
      const asr_forced_exe = b.addExecutable(.{ .name = "tf-qwen3-asr-xpu-forced", .root_module = asr_forced });
      b.step("xpu-qwen3-asr-forced", "Build tf-qwen3-asr-xpu-forced, a clip teacher-forced on a case under the tie rule").dependOn(&b.addInstallArtifact(asr_forced_exe, .{}).step);
      const checkpoint_cli = @import("cuda.zig").checkpointCli(b, target, .ReleaseSafe, null, engines, core);
@@ -474,7 +354,7 @@ index 6f3e50583..d1bb500e1 100644
          .root_source_file = b.path("zig/src/server/main.zig"),
          .target = target,
          .optimize = .ReleaseSafe,
-@@ -292,7 +292,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+@@ -294,7 +294,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
      server.root_module.addOptions("build_options", build_options);
      _ = @import("server.zig").addTo(b, server.root_module, target, .ReleaseSafe);
      const install_server = b.addInstallArtifact(server, .{ .dest_dir = .{ .override = .{ .custom = "xpu/bin" } } });
@@ -536,7 +416,7 @@ index bfcb5ab1b..b1ac1724d 100644
  
  pub const Rows = struct {
 diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
-index ecaa9a1db..8680dfb76 100644
+index 2b00f666a..ab188f2a9 100644
 --- a/zig/src/families/deepseek_v41/draft/calib_env.zig
 +++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
 @@ -65,7 +65,7 @@ pub fn load(gpa: Allocator, io: std.Io, k: Knobs, want: Shape, default_rows: usi
@@ -1065,10 +945,10 @@ index 6b14ceb1f..283258e45 100644
      for (cases) |c| {
 diff --git a/zig/src/server/dunno_env.zig b/zig/src/server/dunno_env.zig
 new file mode 100644
-index 000000000..240d0a494
+index 000000000..dfe724277
 --- /dev/null
 +++ b/zig/src/server/dunno_env.zig
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,172 @@
 +//! DUNNO_* -> TENSORFOLD_* / TF_* startup environment bridge.
 +//! Runs before cli.parse and environment.validate so DUNNO_* is primary and
 +//! always overrides legacy TF_* / TENSORFOLD_* while keeping legacy vars working.
@@ -1121,6 +1001,7 @@ index 000000000..240d0a494
 +    "P2P_PROBE",
 +    "PARALLEL",
 +    "PHASE_METRICS",
++    "PREFILL_BETWEEN",
 +    "PREFILL_BUDGET",
 +    "PREFILL_ORDER",
 +    "PREFILL_POLICY",
@@ -1198,6 +1079,7 @@ index 000000000..240d0a494
 +        "TENSORFOLD_API_KEY",
 +        "TENSORFOLD_MEMORY_RESERVE_GIB",
 +        "TENSORFOLD_MEMORY_LIMIT_GB",
++        "TENSORFOLD_PREFILL_BETWEEN",
 +        "TF_INKLING2_SHARED_KV",
 +        "TF_DUNNO_BRIDGE_LEGACY_ONLY",
 +    };
@@ -1218,6 +1100,7 @@ index 000000000..240d0a494
 +    try env_map.put("DUNNO_API_KEY", "dunno-primary-key");
 +    try env_map.put("DUNNO_MEMORY_RESERVE_GIB", "4");
 +    try env_map.put("DUNNO_MEMORY_LIMIT_GB", "24");
++    try env_map.put("DUNNO_PREFILL_BETWEEN", "256");
 +    try env_map.put("DUNNO_INKLING2_SHARED_KV", "1");
 +
 +    try dunnoEnvBridge(a, &env_map);
@@ -1229,6 +1112,8 @@ index 000000000..240d0a494
 +    try std.testing.expectEqualStrings("4", sys.getenv("TENSORFOLD_MEMORY_RESERVE_GIB").?);
 +    try std.testing.expectEqualStrings("24", env_map.get("TENSORFOLD_MEMORY_LIMIT_GB").?);
 +    try std.testing.expectEqualStrings("24", sys.getenv("TENSORFOLD_MEMORY_LIMIT_GB").?);
++    try std.testing.expectEqualStrings("256", env_map.get("TENSORFOLD_PREFILL_BETWEEN").?);
++    try std.testing.expectEqualStrings("256", sys.getenv("TENSORFOLD_PREFILL_BETWEEN").?);
 +    try std.testing.expectEqualStrings("1", env_map.get("TF_INKLING2_SHARED_KV").?);
 +    try std.testing.expectEqualStrings("1", sys.getenv("TF_INKLING2_SHARED_KV").?);
 +
@@ -1742,7 +1627,7 @@ index 2e97c6789..07373f569 100644
  
  test "loop stop: a stopped Messages reply is a refusal, streamed without an error event" {
 diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
-index c1edea0b8..53690157c 100644
+index 9288eaa65..739d84e05 100644
 --- a/zig/src/server/main.zig
 +++ b/zig/src/server/main.zig
 @@ -1,8 +1,9 @@
@@ -1869,7 +1754,7 @@ index c1edea0b8..53690157c 100644
          return 2;
      }
      if (args.vision) for (@import("core").picture.runtime.warnings(io, a)) |warning| {
-@@ -335,7 +337,7 @@ fn loadText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, template: ?[]co
+@@ -337,7 +339,7 @@ fn loadText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, template: ?[]co
  }
  
  fn fail(message: []const u8) u8 {
@@ -2192,7 +2077,7 @@ index 0416e9f0d..853bbae63 100644
          };
          if (value.get("usage")) |u| if (u == .object) {
 diff --git a/zig/src/server/ollama_e2e_test.zig b/zig/src/server/ollama_e2e_test.zig
-index dc344e6b5..3183cd6e1 100644
+index 173173e65..b4fbb2d4a 100644
 --- a/zig/src/server/ollama_e2e_test.zig
 +++ b/zig/src/server/ollama_e2e_test.zig
 @@ -262,7 +262,7 @@ test "ollama HTTP: seeded chat and completions return the same token ids" {
@@ -2665,7 +2550,7 @@ index 1a551784e..ff757e733 100644
  
      // the whole final response echoes the namespace as it was offered, with its child under it
 diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index 489351779..df77fe555 100644
+index a3d69e7d5..4e49ad83d 100644
 --- a/zig/src/server/root.zig
 +++ b/zig/src/server/root.zig
 @@ -18,6 +18,7 @@ pub const Server = server.Server;
@@ -3000,6 +2885,3 @@ index 727741233..6dea9af90 100644
      try t.expectEqualStrings(reply.get("choices").?.array[0].strField("finish_reason").?, b.strField("finish_reason").?);
      const request = b.get("request").?;
      try t.expectEqual(@as(?i64, 1), request.get("max_tokens").?.int64());
--- 
-2.54.0 (Apple Git-157)
-

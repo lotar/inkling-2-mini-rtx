@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Bare-metal DUNNO 1.0.1 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
+# Bare-metal DUNNO 1.0.2 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
 # for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
 # Defaults: DUNNO Minimal (max, 210K) — Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
-# --reasoning-effort max, uniform T=1.0, verified 39/51 exact numerics (fp8 KV, exact BF16 attention weights & exact expert activations;
-# FULL_KV_BF16/RING_KV_BF16/ATTN_FP8/ATTN_FP8_TC/PREFILL_TC all default OFF), DFlash2 + Suffix spec,
-# START_PROXY=1, PROXY_MINIMAL_MODE=1, CONTEXT_COMPACT_TOKEN_LIMIT=210000, 0 B disk cache writes.
+# --reasoning-effort max, uniform T=1.0, KL-proven All-BF16 reference (`R` / `B_both`: FULL_KV_BF16=1, RING_KV_BF16=1,
+# exact BF16 attention weights & exact expert activations; ATTN_FP8/ATTN_FP8_TC/PREFILL_TC/FOUROVERSIX all default OFF),
+# DFlash2 + Suffix spec, START_PROXY=1, PROXY_MINIMAL_MODE=1, CONTEXT_COMPACT_TOKEN_LIMIT=210000, 0 B disk cache writes.
 #
 # Prerequisites:
 #   Build the portable x86_64_v3 DUNNO tarball once using scripts/build_cuda.sh:
-#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.1.tar.gz
+#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.2.tar.gz
 #
 # Usage:
 #   bash dunno_colab_g4.sh setup    # restore DUNNO binary tarball, fetch + SHA-256 verify weights
@@ -19,7 +19,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${RELEASE_VERSION:-}" ]]; then
-  RELEASE_VERSION="1.0.1"
+  RELEASE_VERSION="1.0.2"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
     _v="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION")"
     [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
@@ -296,16 +296,16 @@ start_server() {
     export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
   fi
 
-  # Verified DUNNO RTX PRO 6000 (sm_120) tuning — exact 39/51 numerics defaults
-  # (e4m3 KV, exact BF16 attention weights, exact expert activations; 0069 ANSWER_TEMP unset, 0 B disk cache writes).
-  # Opt-in higher-precision KV: DUNNO_INKLING2_RING_KV_BF16=1 (patch 0083) or DUNNO_INKLING2_FULL_KV_BF16=1.
-  # Opt-in lossy speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — never silent defaults.
+  # Verified DUNNO RTX PRO 6000 (sm_120) tuning — KL-proven All-BF16 Reference (`R` / `B_both`) defaults:
+  # FULL_KV_BF16=1 + RING_KV_BF16=1 (0.000e+00 reference KL across all 48 attention visits, >55 GiB headroom),
+  # exact BF16 attention weights & exact expert activations; 0069 ANSWER_TEMP unset, 0 B disk cache writes.
+  # Opt-in FAST_FP8 speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0; keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
   export CUDA_CACHE_PATH="$CACHE_DIR/nv"
   export DUNNO_MEMORY_RESERVE_GIB="${DUNNO_MEMORY_RESERVE_GIB:-4}"
   export DUNNO_INKLING2_SHARED_KV="${DUNNO_INKLING2_SHARED_KV:-1}"
   export DUNNO_INKLING2_KV_HOST_GIB="${DUNNO_INKLING2_KV_HOST_GIB:-0}"
-  export DUNNO_INKLING2_FULL_KV_BF16="${DUNNO_INKLING2_FULL_KV_BF16:-0}"
-  export DUNNO_INKLING2_RING_KV_BF16="${DUNNO_INKLING2_RING_KV_BF16:-0}"
+  export DUNNO_INKLING2_FULL_KV_BF16="${DUNNO_INKLING2_FULL_KV_BF16:-1}"
+  export DUNNO_INKLING2_RING_KV_BF16="${DUNNO_INKLING2_RING_KV_BF16:-1}"
   export DUNNO_INKLING2_ATTN_FP8="${DUNNO_INKLING2_ATTN_FP8:-0}"
   export DUNNO_INKLING2_ATTN_FP8_TC="${DUNNO_INKLING2_ATTN_FP8_TC:-0}"
   export DUNNO_INKLING2_PREFILL_TC="${DUNNO_INKLING2_PREFILL_TC:-0}"

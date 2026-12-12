@@ -1,5 +1,5 @@
 # Self-contained 1-command recipe for 1x NVIDIA GeForce RTX 5090 (32 GB VRAM)
-# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.1 CUDA engine + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
+# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.2 CUDA engine (B_ring exact default) + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
 # Single-weight default: Inkling-2-Mini-Derisked (0 B inference SSD writes; --prompt-cache-disk OFF by default)
 #
 # Quick start (Proxy Mode — default):
@@ -13,7 +13,7 @@
 
 services:
   dunno-engine:
-    image: ${IMAGE:-dunno-engine:1.0.1}
+    image: ${IMAGE:-dunno-engine:1.0.2}
     container_name: dunno-5090-engine
     restart: unless-stopped
     ipc: host
@@ -30,13 +30,17 @@ services:
       DUNNO_MEMORY_RESERVE_GIB: "${DUNNO_MEMORY_RESERVE_GIB:-0.5}"
       CUDA_CACHE_PATH: "/cache/nv"
       # --- Memory & Shared Paged KV (32 GB VRAM + Host RAM Spill) ---
-      # Verified 39/51 exact numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
-      # Opt-in higher-precision KV: RING_KV_BF16=1 (+86 MB/slot for 40 sliding rings, patch 0083) or FULL_KV_BF16=1 (+4.16 GB/slot).
-      # Opt-in lossy speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — never silent defaults.
+      # KL-proven RTX 5090 Exact Default (`B_ring`: RING_KV_BF16=1, rest 0):
+      #   #1 KL (2.94e-4 Med KL0, 0.046 Max MKL, 16/16 P16), +2.70 GiB 262K boot margin (40/48 visits BF16),
+      #   #1 5-seed pi20-bench (97/100 clean, 5/5 #09, 0 timeouts).
+      # Opt-in FAST_FP8 (`C_ring`) preset in .env: RING_KV_BF16=1, DUNNO_INKLING2_ATTN_FP8=1,
+      #   DUNNO_INKLING2_ATTN_FP8_TC=1, DUNNO_INKLING2_PREFILL_TC=1, DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0
+      #   (22.0K prefill +60.8%, 297.5 tok/s c=1, 494.3 tok/s c=4 +13.1%, +3.31 GiB WDDM-safe 262K margin).
+      # Keep FOUROVERSIX=0: regressed both cold prefill speed (-6%..-9%) and KL on live sm_120 silicon.
       DUNNO_INKLING2_SHARED_KV: "1"
       DUNNO_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-38}"
       DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-0}"
-      DUNNO_INKLING2_RING_KV_BF16: "${RING_KV_BF16:-0}"
+      DUNNO_INKLING2_RING_KV_BF16: "${RING_KV_BF16:-1}"
       DUNNO_INKLING2_HOST_ASYNC_DMA: "1"
       DUNNO_INKLING2_HOST_HOT_SLOT: "1"
       DUNNO_INKLING2_EMBED_HOST: "${DUNNO_INKLING2_EMBED_HOST:-1}"
@@ -49,7 +53,7 @@ services:
       DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX: "${DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX:-0}"
       DUNNO_REASONING_FIELD: "${DUNNO_REASONING_FIELD:-both}"
       DUNNO_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
-      # --- SM120 Calibrated Speculative Cost Curve (RTX 5090 Measured Exact) ---
+      # --- SM120 Calibrated Speculative Cost Curve (RTX 5090 Measured; ATTN_FP8=0 recalibration tracked alongside v1.0.2) ---
       # Leave DUNNO_INKLING2_DRAFT_CONFIDENCE UNSET (setting it disables vcap).
       DUNNO_INKLING2_COST_PROFILE: "sm120"
       DUNNO_INKLING2_SHARED_COSTS: "${DUNNO_INKLING2_SHARED_COSTS:-1}"
@@ -157,6 +161,9 @@ services:
       CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
       CONTEXT_COMPACT_TOKEN_LIMIT: "${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
       DUNNO_COMPACT_MIN_YIELD_CHARS: "${DUNNO_COMPACT_MIN_YIELD_CHARS:-24000}"
+      DUNNO_COMPACT_STRUCTURED: "${DUNNO_COMPACT_STRUCTURED:-1}"
+      DUNNO_COMPACT_DELETE_ONLY: "${DUNNO_COMPACT_DELETE_ONLY:-0}"
+      DUNNO_SMALL_CAP_THINK_GUARD: "${DUNNO_SMALL_CAP_THINK_GUARD:-1}"
       MIN_P_BV_GUARD: "${MIN_P_BV_GUARD:-1}"
       BV_SAFE_TOP_K: "${BV_SAFE_TOP_K:-64}"
       CONTEXT_WINDOW: "${CONTEXT:-262144}"

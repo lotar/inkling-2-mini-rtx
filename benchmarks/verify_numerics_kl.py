@@ -5,13 +5,17 @@ Measures logit-distribution sensitivity (first-token KL divergence in nats + 16-
 greedy prefix match) across precision / lossy-speed configurations against an all-BF16
 reference (`R`), with zero external dependencies and zero benchmark-specific tuning:
 
-  R      : Reference — --kv-cache bf16, exact BF16 attn, exact experts
-  A      : Verified 39/51 default — --kv-cache fp8, FULL_KV_BF16=0, RING_KV_BF16=0,
-           ATTN_FP8=0, ATTN_FP8_TC=0, PREFILL_TC=0
-  B_ring : A + DUNNO_INKLING2_RING_KV_BF16=1 (+86 MB/slot for 40 sliding rings, 0083)
-  B_full : A + DUNNO_INKLING2_FULL_KV_BF16=1 (+4.16 GB/slot for 8 global caches)
-  C      : Opt-in lossy speed profile — ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1
-  C_4o6  : C + DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1 (checkpoint `fouroversix_mae`)
+  R      : Reference (RTX PRO 6000 96 GB default) — FULL_KV_BF16=1, RING_KV_BF16=1,
+           ATTN_FP8=0, ATTN_FP8_TC=0, PREFILL_TC=0, FOUROVERSIX=0 (all 48 visits BF16)
+  B_ring : RTX 5090 32 GB exact default — FULL_KV_BF16=0, RING_KV_BF16=1,
+           ATTN_FP8=0, ATTN_FP8_TC=0, PREFILL_TC=0, FOUROVERSIX=0 (#1 KL: 2.94e-4, 16/16 P16)
+  A      : v1.0.1 e4m3 baseline — --kv-cache fp8, all 6 precision/speed flags = 0
+  B_full : FULL_KV_BF16=1, RING_KV_BF16=0, rest 0 (+4.16 GB/slot at 262K)
+  C_ring : Opt-in FAST_FP8 (WDDM-safe) — RING_KV_BF16=1, ATTN_FP8=1, ATTN_FP8_TC=1,
+           PREFILL_TC=1, FOUROVERSIX=0
+  V100   : Historical v1.0.0 fast-fp8 — FULL_KV_BF16=1, RING_KV_BF16=0, ATTN_FP8=1,
+           ATTN_FP8_TC=1, PREFILL_TC=1, FOUROVERSIX=0
+  C_4o6  : Diagnostic only — PREFILL_TC_FOUROVERSIX=1 (regressed speed & KL on sm_120)
 
 Verdict thresholds (KL Numerics Verification Gate):
   EQUIVALENT       : median first-token KL < 1e-3 nats AND >= 10/12 (83.3%) 16-token match
@@ -68,23 +72,11 @@ BUILTIN_SANITY_PROMPTS: list[dict[str, Any]] = [
 
 CONFIG_PRESETS: dict[str, dict[str, Any]] = {
     "R": {
-        "desc": "All-BF16 reference (--kv-cache bf16, exact attn, exact experts)",
-        "kv_cache": "bf16",
-        "env": {
-            "DUNNO_INKLING2_FULL_KV_BF16": "0",
-            "DUNNO_INKLING2_RING_KV_BF16": "0",
-            "DUNNO_INKLING2_ATTN_FP8": "0",
-            "DUNNO_INKLING2_ATTN_FP8_TC": "0",
-            "DUNNO_INKLING2_PREFILL_TC": "0",
-            "DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX": "0",
-        },
-    },
-    "A": {
-        "desc": "Verified 39/51 exact default (--kv-cache fp8, exact attn, exact experts)",
+        "desc": "All-BF16 reference / RTX PRO 6000 default (FULL_KV_BF16=1, RING_KV_BF16=1, exact attn & experts)",
         "kv_cache": "fp8",
         "env": {
-            "DUNNO_INKLING2_FULL_KV_BF16": "0",
-            "DUNNO_INKLING2_RING_KV_BF16": "0",
+            "DUNNO_INKLING2_FULL_KV_BF16": "1",
+            "DUNNO_INKLING2_RING_KV_BF16": "1",
             "DUNNO_INKLING2_ATTN_FP8": "0",
             "DUNNO_INKLING2_ATTN_FP8_TC": "0",
             "DUNNO_INKLING2_PREFILL_TC": "0",
@@ -92,7 +84,7 @@ CONFIG_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "B_ring": {
-        "desc": "A + BF16 sliding rings (+86 MB/slot with PROMPT_RING=1, patch 0083)",
+        "desc": "RTX 5090 exact default (RING_KV_BF16=1, rest 0 — #1 KL 2.94e-4, 16/16 P16, +2.70 GiB 262K margin)",
         "kv_cache": "fp8",
         "env": {
             "DUNNO_INKLING2_FULL_KV_BF16": "0",
@@ -103,8 +95,20 @@ CONFIG_PRESETS: dict[str, dict[str, Any]] = {
             "DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX": "0",
         },
     },
+    "A": {
+        "desc": "v1.0.1 e4m3 baseline (--kv-cache fp8, exact attn, exact experts, all 6 flags 0)",
+        "kv_cache": "fp8",
+        "env": {
+            "DUNNO_INKLING2_FULL_KV_BF16": "0",
+            "DUNNO_INKLING2_RING_KV_BF16": "0",
+            "DUNNO_INKLING2_ATTN_FP8": "0",
+            "DUNNO_INKLING2_ATTN_FP8_TC": "0",
+            "DUNNO_INKLING2_PREFILL_TC": "0",
+            "DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX": "0",
+        },
+    },
     "B_full": {
-        "desc": "A + BF16 full-attention KV (+4.16 GB/slot at 262K)",
+        "desc": "BF16 global KV only (FULL_KV_BF16=1, RING_KV_BF16=0 — only +0.08 GiB 262K margin on 5090)",
         "kv_cache": "fp8",
         "env": {
             "DUNNO_INKLING2_FULL_KV_BF16": "1",
@@ -115,11 +119,23 @@ CONFIG_PRESETS: dict[str, dict[str, Any]] = {
             "DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX": "0",
         },
     },
-    "C": {
-        "desc": "Opt-in lossy speed profile (ATTN_FP8 + ATTN_FP8_TC + PREFILL_TC amax/6)",
+    "C_ring": {
+        "desc": "Opt-in FAST_FP8 WDDM-safe preset (RING_KV_BF16=1, ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1, 4o6=0)",
         "kv_cache": "fp8",
         "env": {
             "DUNNO_INKLING2_FULL_KV_BF16": "0",
+            "DUNNO_INKLING2_RING_KV_BF16": "1",
+            "DUNNO_INKLING2_ATTN_FP8": "1",
+            "DUNNO_INKLING2_ATTN_FP8_TC": "1",
+            "DUNNO_INKLING2_PREFILL_TC": "1",
+            "DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX": "0",
+        },
+    },
+    "V100": {
+        "desc": "Historical v1.0.0 fast-fp8 preset (FULL_KV_BF16=1, ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1, 4o6=0)",
+        "kv_cache": "fp8",
+        "env": {
+            "DUNNO_INKLING2_FULL_KV_BF16": "1",
             "DUNNO_INKLING2_RING_KV_BF16": "0",
             "DUNNO_INKLING2_ATTN_FP8": "1",
             "DUNNO_INKLING2_ATTN_FP8_TC": "1",
@@ -128,7 +144,7 @@ CONFIG_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "C_4o6": {
-        "desc": "C + checkpoint-declared fouroversix_mae block scaling (patch 0083)",
+        "desc": "Diagnostic only: PREFILL_TC_FOUROVERSIX=1 (regressed both speed & KL on RTX 5090 sm_120)",
         "kv_cache": "fp8",
         "env": {
             "DUNNO_INKLING2_FULL_KV_BF16": "0",
@@ -221,10 +237,20 @@ def classify_verdict(
     median_first_kl: float,
     prefix16_matched: int,
     total_prompts: int,
+    *,
+    short_cand_prompts: int = 0,
+    short_ref_prompts: int = 0,
 ) -> str:
-    """Apply KL Numerics Verification Gate classification."""
-    if total_prompts <= 0 or math.isnan(median_first_kl):
+    """Apply KL Numerics Verification Gate classification.
+
+    Degenerate short-prefix captures (`< min_tokens` per prompt, default 64) can NEVER pass `EQUIVALENT`:
+    - Any truncated/degenerate reference prompt returns `INSUFFICIENT_DATA`.
+    - Any truncated/degenerate candidate prompt returns `MATERIALLY_LOSSY`.
+    """
+    if total_prompts <= 0 or math.isnan(median_first_kl) or short_ref_prompts > 0:
         return "INSUFFICIENT_DATA"
+    if short_cand_prompts > 0:
+        return "MATERIALLY_LOSSY"
     match_ratio = prefix16_matched / total_prompts
     if median_first_kl < 1e-3 and match_ratio >= (10.0 / 12.0 - 1e-9):
         return "EQUIVALENT"
@@ -233,23 +259,45 @@ def classify_verdict(
     return "BORDERLINE"
 
 
-def _extract_token_steps(choice: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract normalized per-token {token, logprob, top_logprobs} from OpenAI choice."""
+def _extract_token_steps_with_counts(choice: dict[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
+    """Extract ordered (reasoning_content + content) logprob steps starting at exact token 0.
+
+    Thinking models (e.g. Inkling-2-Mini-Derisked under reasoning_effort=medium/max) emit
+    their initial generated tokens under `logprobs.reasoning_content` before `logprobs.content`.
+    Reading only `content` silently dropped reasoning tokens and produced 0-step false passes.
+    """
     lp_obj = choice.get("logprobs") or {}
-    content_lp = lp_obj.get("content") or []
-    steps: list[dict[str, Any]] = []
-    for item in content_lp:
-        tok = item.get("token", "")
-        lp = item.get("logprob")
-        top_map: dict[str, float] = {}
-        for entry in item.get("top_logprobs") or []:
-            t = entry.get("token")
-            v = entry.get("logprob")
-            if t is not None and v is not None and math.isfinite(float(v)):
-                top_map[str(t)] = float(v)
-        if tok not in top_map and lp is not None and math.isfinite(float(lp)):
-            top_map[str(tok)] = float(lp)
-        steps.append({"token": str(tok), "logprob": float(lp) if lp is not None else None, "top": top_map})
+    rc_list = lp_obj.get("reasoning_content") or []
+    ct_list = lp_obj.get("content") or []
+
+    def _norm(items: list[dict[str, Any]], section: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in items:
+            tok = str(item.get("token", ""))
+            lp = item.get("logprob")
+            top_map: dict[str, float] = {}
+            for entry in item.get("top_logprobs") or []:
+                t = entry.get("token")
+                v = entry.get("logprob")
+                if t is not None and v is not None and math.isfinite(float(v)):
+                    top_map[str(t)] = float(v)
+            if tok not in top_map and lp is not None and math.isfinite(float(lp)):
+                top_map[tok] = float(lp)
+            out.append({
+                "section": section,
+                "token": tok,
+                "logprob": float(lp) if lp is not None else None,
+                "top": top_map,
+            })
+        return out
+
+    steps = _norm(rc_list, "reasoning") + _norm(ct_list, "content")
+    return steps, len(rc_list), len(ct_list)
+
+
+def _extract_token_steps(choice: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract normalized ordered per-token {section, token, logprob, top} from OpenAI choice."""
+    steps, _, _ = _extract_token_steps_with_counts(choice)
     return steps
 
 
@@ -292,6 +340,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     url = args.base_url.rstrip("/") + "/chat/completions"
     api_key = args.api_key or os.environ.get("DUNNO_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
 
+    min_steps = max(1, int(getattr(args, "min_steps", 64)))
     records: list[dict[str, Any]] = []
     t_start = time.monotonic()
     for i, item in enumerate(prompts, 1):
@@ -305,7 +354,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
             "top_logprobs": args.top_logprobs,
         }
         if args.reasoning_effort:
-            payload["chat_template_kwargs"] = {"reasoning_effort": args.reasoning_effort}
+            payload["reasoning_effort"] = args.reasoning_effort
         t0 = time.monotonic()
         resp = _http_post_json(url, payload, api_key, args.timeout)
         dt = time.monotonic() - t0
@@ -313,13 +362,22 @@ def cmd_capture(args: argparse.Namespace) -> int:
         msg = choice.get("message") or {}
         content = (msg.get("content") or "")
         reasoning = (msg.get("reasoning") or msg.get("reasoning_content") or "")
-        steps = _extract_token_steps(choice)
+        steps, n_rc_steps, n_ct_steps = _extract_token_steps_with_counts(choice)
         usage = resp.get("usage") or {}
+        if len(steps) < min_steps:
+            raise RuntimeError(
+                f"Prompt {item['id']} produced only {len(steps)} logprob steps "
+                f"(reasoning={n_rc_steps}, content={n_ct_steps}) < required min_steps={min_steps}! "
+                f"usage={usage}, finish_reason={choice.get('finish_reason')}"
+            )
         text_sha = hashlib.sha256((reasoning + "\n---\n" + content).encode("utf-8")).hexdigest()[:16]
         records.append({
             "id": item["id"],
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),
+            "n_steps": len(steps),
+            "n_rc_steps": n_rc_steps,
+            "n_ct_steps": n_ct_steps,
             "elapsed_s": round(dt, 3),
             "finish_reason": choice.get("finish_reason"),
             "text_sha16": text_sha,
@@ -329,16 +387,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
         print(
             f"[{args.label}] {i:2d}/{len(prompts)} {item['id']:<18s} "
             f"ptok={usage.get('prompt_tokens')} ctok={usage.get('completion_tokens')} "
-            f"steps_lp={len(steps)} sha={text_sha} ({dt:.2f}s)",
+            f"steps_lp={len(steps)} (rc={n_rc_steps},ct={n_ct_steps}) sha={text_sha} ({dt:.2f}s)",
             flush=True,
         )
 
     out_doc = {
-        "schema": "dunno.numerics_kl.v1",
+        "schema": "dunno.numerics_kl.v2",
         "label": args.label,
         "model": args.model,
         "base_url": args.base_url,
         "max_tokens": args.max_tokens,
+        "min_steps": min_steps,
         "top_logprobs": args.top_logprobs,
         "reasoning_effort": args.reasoning_effort,
         "captured_at_unix": int(time.time()),
@@ -352,15 +411,25 @@ def cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
-def compare_captures(ref_doc: dict[str, Any], cand_doc: dict[str, Any], prefix_k: int = 16) -> dict[str, Any]:
+def compare_captures(
+    ref_doc: dict[str, Any],
+    cand_doc: dict[str, Any],
+    prefix_k: int = 16,
+    min_tokens: int = 64,
+) -> dict[str, Any]:
     ref_by_id = {r["id"]: r for r in ref_doc["records"]}
     cand_by_id = {r["id"]: r for r in cand_doc["records"]}
     shared_ids = [r["id"] for r in ref_doc["records"] if r["id"] in cand_by_id]
+
+    eff_prefix_k = max(1, int(prefix_k))
+    eff_min_tokens = max(eff_prefix_k, int(min_tokens))
 
     first_kls: list[float] = []
     prefix_kls: list[float] = []
     p16_matches = 0
     full_sha_matches = 0
+    short_ref_prompts = 0
+    short_cand_prompts = 0
     per_prompt: list[dict[str, Any]] = []
 
     for pid in shared_ids:
@@ -375,14 +444,20 @@ def compare_captures(ref_doc: dict[str, Any], cand_doc: dict[str, Any], prefix_k
         if not math.isnan(kl0):
             first_kls.append(kl0)
 
+        ref_short = len(r_toks) < eff_min_tokens
+        cand_short = len(c_toks) < eff_min_tokens
+        if ref_short:
+            short_ref_prompts += 1
+        if cand_short:
+            short_cand_prompts += 1
+
         match_len = prefix_match_len(r_toks, c_toks)
-        req_k = min(prefix_k, len(r_toks), len(c_toks))
-        p16_ok = (match_len >= req_k and req_k > 0) or (
-            not r_steps and not c_steps and rr.get("text_sha16") == cc.get("text_sha16")
-        )
+        # Never shrink req_k below prefix_k / min_tokens: 1-token or short-prefix outputs MUST NOT match!
+        min_tokens_ok = (not ref_short) and (not cand_short)
+        p16_ok = min_tokens_ok and (match_len >= eff_prefix_k)
         if p16_ok:
             p16_matches += 1
-        if rr.get("text_sha16") == cc.get("text_sha16"):
+        if min_tokens_ok and rr.get("text_sha16") == cc.get("text_sha16"):
             full_sha_matches += 1
 
         step_kls = []
@@ -398,20 +473,32 @@ def compare_captures(ref_doc: dict[str, Any], cand_doc: dict[str, Any], prefix_k
             "id": pid,
             "first_kl_nats": kl0,
             "mean_matched_kl_nats": mean_step_kl,
+            "ref_tokens": len(r_toks),
+            "cand_tokens": len(c_toks),
+            "min_tokens_ok": min_tokens_ok,
             "prefix_match_len": match_len,
             "p16_ok": p16_ok,
-            "full_sha_match": rr.get("text_sha16") == cc.get("text_sha16"),
+            "full_sha_match": min_tokens_ok and (rr.get("text_sha16") == cc.get("text_sha16")),
         })
 
     med_kl0 = statistics.median(first_kls) if first_kls else float("nan")
     max_kl0 = max(first_kls) if first_kls else float("nan")
     med_prefix_kl = statistics.median(prefix_kls) if prefix_kls else float("nan")
-    verdict = classify_verdict(med_kl0, p16_matches, len(shared_ids))
+    verdict = classify_verdict(
+        med_kl0,
+        p16_matches,
+        len(shared_ids),
+        short_cand_prompts=short_cand_prompts,
+        short_ref_prompts=short_ref_prompts,
+    )
 
     return {
         "ref_label": ref_doc.get("label", "R"),
         "cand_label": cand_doc.get("label", "cand"),
         "n_prompts": len(shared_ids),
+        "min_tokens_required": eff_min_tokens,
+        "short_ref_prompts": short_ref_prompts,
+        "short_cand_prompts": short_cand_prompts,
         "median_first_kl_nats": med_kl0,
         "max_first_kl_nats": max_kl0,
         "median_prefix_kl_nats": med_prefix_kl,
@@ -425,19 +512,20 @@ def compare_captures(ref_doc: dict[str, Any], cand_doc: dict[str, Any], prefix_k
 def cmd_compare(args: argparse.Namespace) -> int:
     with open(args.ref, encoding="utf-8") as fh:
         ref_doc = json.load(fh)
-    print(f"Reference: {ref_doc.get('label')} ({len(ref_doc['records'])} prompts) from {args.ref}\n")
-    print(f"{'Candidate':<12s} | {'Med KL0 (nats)':>14s} | {'Max KL0 (nats)':>14s} | {'P16 Match':>10s} | {'Full SHA':>9s} | Verdict")
-    print("-" * 82)
+    print(f"Reference: {ref_doc.get('label')} ({len(ref_doc['records'])} prompts, min_tokens>={args.min_tokens}) from {args.ref}\n")
+    print(f"{'Candidate':<12s} | {'Med KL0 (nats)':>14s} | {'Max KL0 (nats)':>14s} | {'P16 Match':>10s} | {'Short':>6s} | {'Full SHA':>9s} | Verdict")
+    print("-" * 92)
     summaries = []
     for path in args.cand:
         with open(path, encoding="utf-8") as fh:
             cand_doc = json.load(fh)
-        res = compare_captures(ref_doc, cand_doc, prefix_k=args.prefix_k)
+        res = compare_captures(ref_doc, cand_doc, prefix_k=args.prefix_k, min_tokens=args.min_tokens)
         summaries.append(res)
         print(
             f"{res['cand_label']:<12s} | {res['median_first_kl_nats']:14.6e} | "
             f"{res['max_first_kl_nats']:14.6e} | "
             f"{res['prefix16_matched']:4d}/{res['n_prompts']:<5d} | "
+            f"{res['short_cand_prompts']:6d} | "
             f"{res['full_sha_matched']:3d}/{res['n_prompts']:<5d} | {res['verdict']}"
         )
     if args.json_out:
@@ -454,7 +542,7 @@ def cmd_matrix_cmd(args: argparse.Namespace) -> int:
     print(f"# === DUNNO 4-Config (+ 0083) T=0 Numerics KL Gate ({args.gpu.upper()}, --no-drafts) ===")
     print(f"# Target endpoint: http://127.0.0.1:{port}/v1  (model: {model})")
     print(f"# Prompts JSONL  : {prompts}  (12 saved >=100K-token requests recommended)\n")
-    for cfg_name in ("R", "A", "B_ring", "B_full", "C", "C_4o6"):
+    for cfg_name in ("R", "B_ring", "A", "B_full", "C_ring", "V100", "C_4o6"):
         cfg = CONFIG_PRESETS[cfg_name]
         env_str = " ".join(f"{k}={v}" for k, v in cfg["env"].items())
         print(f"# [{cfg_name}] {cfg['desc']}")
@@ -464,13 +552,14 @@ def cmd_matrix_cmd(args: argparse.Namespace) -> int:
         )
         print(
             f"python3 benchmarks/verify_numerics_kl.py capture --base-url http://127.0.0.1:{port}/v1 "
-            f"--model {model} --label {cfg_name} --prompts-jsonl {prompts} --out /tmp/kl_{cfg_name}.json\n"
+            f"--model {model} --label {cfg_name} --reasoning-effort medium --max-tokens 192 --min-steps 64 "
+            f"--prompts-jsonl {prompts} --out /tmp/kl_{cfg_name}.json\n"
         )
     print("# Compare all candidates against all-BF16 reference R:")
     print(
         "python3 benchmarks/verify_numerics_kl.py compare "
         "--ref /tmp/kl_R.json "
-        "--cand /tmp/kl_A.json /tmp/kl_B_ring.json /tmp/kl_B_full.json /tmp/kl_C.json /tmp/kl_C_4o6.json "
+        "--cand /tmp/kl_B_ring.json /tmp/kl_A.json /tmp/kl_B_full.json /tmp/kl_C_ring.json /tmp/kl_V100.json /tmp/kl_C_4o6.json "
         "--json-out /tmp/kl_matrix_summary.json"
     )
     return 0
@@ -501,14 +590,31 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
     assert classify_verdict(2e-2, 12, 12) == "MATERIALLY_LOSSY"
     assert classify_verdict(1e-5, 6, 12) == "MATERIALLY_LOSSY"
 
-    # 5. End-to-end compare_captures() check on synthetic 12-prompt captures
-    def _mk_doc(label: str, shift: float, diverge_count: int) -> dict[str, Any]:
+    # 5. Ordered reasoning_content + content logprob extraction check (never silently ignore reasoning_content)
+    rc_choice = {
+        "logprobs": {
+            "reasoning_content": [
+                {"token": "<think>", "logprob": -0.05, "top_logprobs": [{"token": "<think>", "logprob": -0.05}]},
+                {"token": "step", "logprob": -0.10, "top_logprobs": [{"token": "step", "logprob": -0.10}]},
+            ],
+            "content": [
+                {"token": "42", "logprob": -0.02, "top_logprobs": [{"token": "42", "logprob": -0.02}]},
+            ],
+        }
+    }
+    rc_steps, n_rc, n_ct = _extract_token_steps_with_counts(rc_choice)
+    assert (n_rc, n_ct) == (2, 1), (n_rc, n_ct)
+    assert [s["token"] for s in rc_steps] == ["<think>", "step", "42"], rc_steps
+    assert [s["section"] for s in rc_steps] == ["reasoning", "reasoning", "content"], rc_steps
+
+    # 6. End-to-end compare_captures() check on synthetic 12-prompt captures (64 tokens >= 64 min_tokens)
+    def _mk_doc(label: str, shift: float, diverge_count: int, n_tokens: int = 64) -> dict[str, Any]:
         recs = []
         for i in range(12):
             div = i < diverge_count
             p_top = max(0.05, min(0.95, 0.90 - shift))
             p_alt = 1.0 - p_top - 0.02
-            toks = [f"t{k}" if not (div and k == 5) else "DIFF" for k in range(20)]
+            toks = [f"t{k}" if not (div and k == 5) else "DIFF" for k in range(n_tokens)]
             steps = [
                 {
                     "token": t,
@@ -524,9 +630,9 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
             })
         return {"label": label, "records": recs}
 
-    ref_doc = _mk_doc("R", 0.0, 0)
-    eq_doc = _mk_doc("A", 0.002, 1)
-    lossy_doc = _mk_doc("C", 0.35, 7)
+    ref_doc = _mk_doc("R", 0.0, 0, n_tokens=64)
+    eq_doc = _mk_doc("B_ring", 0.002, 1, n_tokens=64)
+    lossy_doc = _mk_doc("C", 0.35, 7, n_tokens=64)
 
     res_eq = compare_captures(ref_doc, eq_doc)
     res_lossy = compare_captures(ref_doc, lossy_doc)
@@ -535,11 +641,30 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
     assert res_lossy["verdict"] == "MATERIALLY_LOSSY", res_lossy
     assert res_lossy["prefix16_matched"] == 5, res_lossy
 
+    # 7. Degenerate 1-token / short-prefix (<64 tokens) candidates MUST NEVER pass EQUIVALENT!
+    one_tok_doc = _mk_doc("DEGEN_1TOK", 0.0, 0, n_tokens=1)
+    res_1tok = compare_captures(ref_doc, one_tok_doc)
+    assert res_1tok["verdict"] != "EQUIVALENT", res_1tok
+    assert res_1tok["verdict"] == "MATERIALLY_LOSSY", res_1tok
+    assert res_1tok["prefix16_matched"] == 0, res_1tok
+    assert res_1tok["short_cand_prompts"] == 12, res_1tok
+
+    short63_doc = _mk_doc("DEGEN_63TOK", 0.0, 0, n_tokens=63)
+    res_63tok = compare_captures(ref_doc, short63_doc)
+    assert res_63tok["verdict"] == "MATERIALLY_LOSSY", res_63tok
+    assert res_63tok["short_cand_prompts"] == 12, res_63tok
+
+    short_ref_doc = _mk_doc("REF_SHORT", 0.0, 0, n_tokens=32)
+    res_sref = compare_captures(short_ref_doc, eq_doc)
+    assert res_sref["verdict"] == "INSUFFICIENT_DATA", res_sref
+    assert res_sref["short_ref_prompts"] == 12, res_sref
+
     print(
         f"verify_numerics_kl.py self-test PASS: "
-        f"kl_id=0.0, kl_bernoulli={got_kl:.6f} (exact), "
-        f"synth_A={res_eq['verdict']} (med_kl={res_eq['median_first_kl_nats']:.2e}, p16={res_eq['prefix16_matched']}/12), "
-        f"synth_C={res_lossy['verdict']} (med_kl={res_lossy['median_first_kl_nats']:.2e}, p16={res_lossy['prefix16_matched']}/12)"
+        f"kl_id=0.0, kl_bernoulli={got_kl:.6f} (exact), rc_plus_ct={len(rc_steps)}, "
+        f"synth_B_ring={res_eq['verdict']} (med_kl={res_eq['median_first_kl_nats']:.2e}, p16={res_eq['prefix16_matched']}/12), "
+        f"synth_C={res_lossy['verdict']} (med_kl={res_lossy['median_first_kl_nats']:.2e}, p16={res_lossy['prefix16_matched']}/12), "
+        f"degen_1tok={res_1tok['verdict']} (short={res_1tok['short_cand_prompts']}/12)"
     )
     return 0
 
@@ -552,12 +677,13 @@ def main() -> int:
     p_cap.add_argument("--base-url", required=True, help="e.g. http://127.0.0.1:8889/v1")
     p_cap.add_argument("--model", default="Inkling-2-Mini-Derisked")
     p_cap.add_argument("--api-key", default="")
-    p_cap.add_argument("--label", required=True, help="Config label (R, A, B_ring, B_full, C, C_4o6)")
+    p_cap.add_argument("--label", required=True, help="Config label (R, B_ring, A, B_full, C_ring, V100, C_4o6)")
     p_cap.add_argument("--prompts-jsonl", default=None, help="JSONL of saved prompts (defaults to 12 built-in sanity prompts)")
     p_cap.add_argument("--max-prompts", type=int, default=12)
-    p_cap.add_argument("--max-tokens", type=int, default=48)
+    p_cap.add_argument("--max-tokens", type=int, default=192)
+    p_cap.add_argument("--min-steps", type=int, default=64, help="Hard minimum ordered logprob steps required per prompt (default: 64)")
     p_cap.add_argument("--top-logprobs", type=int, default=20)
-    p_cap.add_argument("--reasoning-effort", default="none", help="Chat template reasoning_effort (default: none for fast T=0 gate)")
+    p_cap.add_argument("--reasoning-effort", default="medium", help="Request reasoning_effort (default: medium; use medium/max for thinking models)")
     p_cap.add_argument("--timeout", type=float, default=300.0)
     p_cap.add_argument("--out", required=True, help="Output JSON path")
     p_cap.set_defaults(func=cmd_capture)
@@ -566,6 +692,7 @@ def main() -> int:
     p_cmp.add_argument("--ref", required=True, help="Reference capture JSON (config R)")
     p_cmp.add_argument("--cand", nargs="+", required=True, help="One or more candidate capture JSONs")
     p_cmp.add_argument("--prefix-k", type=int, default=16, help="Greedy prefix match length (default: 16)")
+    p_cmp.add_argument("--min-tokens", type=int, default=64, help="Minimum logprob steps required per prompt (default: 64; rejects short/degenerate outputs)")
     p_cmp.add_argument("--json-out", default=None, help="Optional summary JSON output path")
     p_cmp.set_defaults(func=cmd_compare)
 

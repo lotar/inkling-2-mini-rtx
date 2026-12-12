@@ -174,7 +174,9 @@ class MockBackend:
                             if isinstance(item, (int, float)):
                                 time.sleep(float(item))
                                 continue
-                            if item == "[DONE]":
+                            if isinstance(item, bytes):
+                                self.wfile.write(item)
+                            elif item == "[DONE]":
                                 self.wfile.write(b"data: [DONE]\n\n")
                             else:
                                 self.wfile.write(b"data: " + json.dumps(item).encode("utf-8") + b"\n\n")
@@ -296,8 +298,8 @@ class TestEndpointsAndAuth(unittest.TestCase):
             self.assertEqual(h1["brand"], "DUNNO")
             self.assertEqual(h1["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h1["based_on"], "tensorfold")
-            self.assertEqual(h1["release"], "1.0.1")
-            self.assertEqual(h1["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h1["release"], "1.0.2")
+            self.assertEqual(h1["version"], "dunno-proxy/1.0.2")
             self.assertEqual(h1["profile"], "5090")
             self.assertTrue(h1["engine_has_0079"])
             self.assertFalse(h1["dual_checkpoint_enabled"])
@@ -305,7 +307,7 @@ class TestEndpointsAndAuth(unittest.TestCase):
 
             st2, h2 = p6000.get_json("/health")
             self.assertEqual(st2, 200)
-            self.assertEqual(h2["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h2["version"], "dunno-proxy/1.0.2")
             self.assertEqual(h2["profile"], "6000")
             self.assertFalse(h2["engine_has_0079"])
             self.assertTrue(h2["dual_checkpoint_enabled"])
@@ -1373,7 +1375,7 @@ class TestV62Upgrades(unittest.TestCase):
             self.assertEqual(st, 200)
             # ZERO arbiter call (strictly 3 upstream calls!)
             self.assertEqual(len(b1.requests), 3)
-            self.assertEqual(resp["dunno_meta"]["version"], "1.0.1")
+            self.assertEqual(resp["dunno_meta"]["version"], "1.0.2")
             self.assertEqual(resp["dunno_meta"]["vote"], "weighted:1/3")
             args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             self.assertEqual(args["command"], "git diff src/core.py")
@@ -1817,7 +1819,7 @@ class TestV63ZeroBenchmaxUpgrades(unittest.TestCase):
         try:
             st, h = proxy.get_json("/health")
             self.assertEqual(st, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
             self.assertTrue(h["presubmit_spec_critique"])
             self.assertAlmostEqual(h["thinking_min_p"], 0.03)
             self.assertEqual(h["adaptive_floors"]["explore"], 2048)
@@ -3548,7 +3550,7 @@ class TestV64SyncedForensicBugFixes(unittest.TestCase):
         try:
             st_h, h = p_i.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
             self.assertEqual(h["nontool_longctx_min_budget"], 4096)
             self.assertTrue(h["capabilities"]["supports_adaptive_min_budget"])
 
@@ -4023,7 +4025,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
         try:
             st_h, h = proxy.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
             self.assertFalse(h["presubmit_spec_critique"])
             self.assertFalse(h["presubmit_audit_enable"])
             self.assertEqual(h["bg_detach_penalty"], 0.0)
@@ -4770,7 +4772,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             dp.build_arg_parser().parse_args(["--minimal-mode", "--consensus-mode"])
 
     def test_128_v100_release_health_probe_auth_unlatched_rebuild_and_first_nonempty_user(self):
-        # 1. /health exposes single-source SemVer "release": "1.0.1" + optional "git_sha"
+        # 1. /health exposes single-source SemVer "release": "1.0.2" + optional "git_sha"
         b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
         p1 = RunningProxy(dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
         try:
@@ -4780,8 +4782,8 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             self.assertEqual(h["brand"], "DUNNO")
             self.assertEqual(h["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h["based_on"], "tensorfold")
-            self.assertEqual(h["release"], "1.0.1")
-            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
+            self.assertEqual(h["release"], "1.0.2")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
             self.assertIn("git_sha", h)
         finally:
             p1.close()
@@ -5134,6 +5136,505 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             p_on.close()
             p_min.close()
             b1.close()
+
+
+class TestSlice1HygieneAndCompaction(unittest.TestCase):
+    """Stage 0A tests for 2B Slice 1B P0/P1 proxy hygiene, isolation, atomic commits, JSON compaction & SSE."""
+
+    def test_130_attempt_isolated_compaction_3way_and_zero_prompt_leakage(self):
+        """T-ISO: 3 interleaved attempts with identical system+user[0] stay isolated with 0 prompt token leakage."""
+        b1 = MockBackend(
+            handler=lambda body, i: make_completion(
+                tool_calls=bash_tc("git status"),
+                ptok=218000 if len(body.get("messages") or []) >= 20 else 6000,
+                cached_tokens=200000 if len(body.get("messages") or []) >= 20 else 5000,
+            )
+        )
+        cfg = dp.DunnoProxyConfig(
+            profile="5090",
+            backend=b1.url,
+            engine_has_0079="1",
+            proxy_minimal_mode=True,
+            context_window=262144,
+        )
+        proxy = RunningProxy(cfg)
+        try:
+            sys_msg = {"role": "system", "content": "SYS_SHARED_ISO"}
+            usr_msg = {"role": "user", "content": "Fix shared SWE task prompt verbatim."}
+
+            # Branch A: long trajectory (>210K chars calibrated / >700K chars raw)
+            msgs_a = [sys_msg, usr_msg]
+            for i in range(22):
+                msgs_a.append({
+                    "role": "tool",
+                    "tool_call_id": f"a_{i}",
+                    "content": json.dumps({"returncode": 0, "output": f"A_HEAD_{i}\n" + ("A" * 34000) + f"\nA_TAIL_{i}"}),
+                })
+            # Branches B and C: shorter trajectories sharing IDENTICAL system + user[0]
+            msgs_b = [sys_msg, usr_msg]
+            for i in range(12):
+                msgs_b.append({
+                    "role": "tool",
+                    "tool_call_id": f"b_{i}",
+                    "content": json.dumps({"returncode": 0, "output": f"B_OUT_{i}_" + ("B" * 4500)}),
+                })
+            msgs_c = [sys_msg, usr_msg]
+            for i in range(14):
+                msgs_c.append({
+                    "role": "tool",
+                    "tool_call_id": f"c_{i}",
+                    "content": json.dumps({"returncode": 0, "output": f"C_OUT_{i}_" + ("C" * 4200)}),
+                })
+
+            # Send Branch A -> compacts & commits watermark ONLY under fp::att-a!
+            st_a, resp_a = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs_a, "tools": [BASH_TOOL]},
+                headers={"X-Dunno-Attempt-Id": "att-a"},
+            )
+            self.assertEqual(st_a, 200)
+            self.assertTrue(resp_a["dunno_meta"]["compacted"])
+
+            fp_a = dp.conversation_fingerprint(msgs_a, attempt_id="att-a")
+            fp_b = dp.conversation_fingerprint(msgs_b, attempt_id="att-b")
+            fp_c = dp.conversation_fingerprint(msgs_c, attempt_id="att-c")
+            self.assertNotEqual(fp_a, fp_b)
+            self.assertNotEqual(fp_b, fp_c)
+            self.assertGreater(proxy.state.compaction_watermarks.get_levels(fp_a)[0], 0)
+            self.assertEqual(proxy.state.compaction_watermarks.get_levels(fp_b), (0, 0, 0))
+            self.assertEqual(proxy.state.compaction_watermarks.get_levels(fp_c), (0, 0, 0))
+
+            # Interleave Branches B and C -> MUST remain byte-identical to uncompacted originals!
+            st_b, resp_b = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs_b, "tools": [BASH_TOOL], "extra_body": {"attempt_id": "att-b"}},
+                headers={"X-Dunno-Attempt-Id": "att-b"},
+            )
+            st_c, resp_c = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs_c, "tools": [BASH_TOOL], "dunno_attempt_id": "att-c"},
+            )
+            self.assertEqual(st_b, 200)
+            self.assertEqual(st_c, 200)
+            self.assertFalse(resp_b["dunno_meta"]["compacted"])
+            self.assertFalse(resp_c["dunno_meta"]["compacted"])
+
+            sent_a = b1.requests[0]["body"]
+            sent_b = b1.requests[1]["body"]
+            sent_c = b1.requests[2]["body"]
+            self.assertEqual(sent_b["messages"], msgs_b)
+            self.assertEqual(sent_c["messages"], msgs_c)
+            # Zero attempt_id leakage into upstream messages or request body -> 100% KV prefix sharing!
+            self.assertEqual(sent_a["messages"][:2], sent_b["messages"][:2])
+            self.assertEqual(sent_b["messages"][:2], sent_c["messages"][:2])
+            for sent, aid in ((sent_a, "att-a"), (sent_b, "att-b"), (sent_c, "att-c")):
+                raw_wire = json.dumps(sent)
+                self.assertNotIn(aid, raw_wire)
+                self.assertNotIn("dunno_attempt_id", sent)
+                self.assertNotIn("extra_body", sent)
+
+            # Length-regression guard (even WITHOUT X-Dunno-Attempt-Id):
+            # Seed watermark=24 on bare fp, then send a fresh 12-msg trajectory (max_eligible=4 < 24)
+            fp_bare = dp.conversation_fingerprint(msgs_b)
+            proxy.state.compaction_watermarks.update_levels(fp_bare, 24, 0, 0)
+            out_short, did_short = dp.maybe_compact_proactive({"messages": msgs_b, "tools": [BASH_TOOL]}, proxy.state)
+            self.assertFalse(did_short)
+            self.assertEqual(out_short["messages"], msgs_b)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_131_atomic_watermark_rollback_on_500_and_immutable_400_l2_retry(self):
+        """T-RETRY: Failed 500/400 never commits watermarks; 400 retry after proactive L1 compacts from immutable original."""
+        # 1) HTTP 500 failure -> watermarks MUST remain (0, 0, 0) and context_compactions == 0!
+        b_err = MockBackend(handler=lambda body, i: (500, {"error": {"message": "upstream boom"}}))
+        cfg_err = dp.DunnoProxyConfig(
+            profile="5090",
+            backend=b_err.url,
+            engine_has_0079="1",
+            proxy_minimal_mode=True,
+            context_window=262144,
+            upstream_retry_once=False,
+        )
+        p_err = RunningProxy(cfg_err)
+        try:
+            msgs = [{"role": "system", "content": "SYS_ATOMIC"}, {"role": "user", "content": "Atomic test"}]
+            for i in range(22):
+                msgs.append({"role": "tool", "tool_call_id": f"m{i}", "content": f"H{i}_" + ("X" * 35000) + f"_T{i}"})
+            fp = dp.conversation_fingerprint(msgs, attempt_id="fail-500")
+            st, _ = p_err.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]},
+                headers={"X-Dunno-Attempt-Id": "fail-500"},
+            )
+            self.assertEqual(st, 500)
+            self.assertEqual(p_err.state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+            self.assertEqual(p_err.state.metrics.context_compactions, 0)
+        finally:
+            p_err.close()
+            b_err.close()
+
+        # 2) Proactive L1 -> upstream 400 overflow -> L2 retry MUST be byte-identical to direct L2 from original!
+        def _handler_400_then_200(body, i):
+            if i == 0:
+                return (400, {"error": {"message": "rendered prompt has 266000 tokens, exceeds the context window of 262144 tokens"}})
+            return make_completion(tool_calls=bash_tc("pytest -q"), ptok=140000)
+
+        b_rec = MockBackend(handler=_handler_400_then_200)
+        cfg_rec = dp.DunnoProxyConfig(
+            profile="5090",
+            backend=b_rec.url,
+            engine_has_0079="1",
+            proxy_minimal_mode=True,
+            context_window=262144,
+            upstream_retry_once=False,
+        )
+        p_rec = RunningProxy(cfg_rec)
+        try:
+            # Build 20 msgs: first 16 are 2,500 chars (not compacted at L1, compacted at L2) + 4 stale reasoning msgs (L1)
+            msgs_r = [{"role": "system", "content": "SYS_IMMUT"}, {"role": "user", "content": "Immutable retry test"}]
+            for i in range(16):
+                msgs_r.append({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": ("R" * 45000) if i < 4 else "",
+                    "tool_calls": bash_tc(f"cat f{i}.py", call_id=f"c{i}"),
+                })
+                msgs_r.append({
+                    "role": "tool",
+                    "tool_call_id": f"c{i}",
+                    "content": f"HEAD_{i}_" + ("D" * 2450) + f"_TAIL_{i}",
+                })
+            body_r = {"model": "Inkling", "messages": msgs_r, "tools": [BASH_TOOL]}
+            fp_r = dp.conversation_fingerprint(msgs_r, attempt_id="retry-l2")
+            # Seed calibration so proactive L1 fires on turn 1
+            p_rec.state.token_calibration.record(fp_r, dp.estimate_prompt_chars(body_r), 220000)
+            st, _ = p_rec.post_json("/v1/chat/completions", body_r, headers={"X-Dunno-Attempt-Id": "retry-l2"})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b_rec.requests), 2)
+            # Committed levels after HTTP 200
+            wm1, wm2, wm3 = p_rec.state.compaction_watermarks.get_levels(fp_r)
+            self.assertGreater(wm1, 0)
+            # Retry messages MUST be byte-identical to applying committed levels directly to canonicalized original msgs_r!
+            canon_body, _ = dp.canonicalize_request(body_r)
+            direct_msgs, _, _ = dp._apply_compaction_levels(
+                canon_body["messages"], wm1, wm2, wm3, structured=cfg_rec.compact_structured, delete_only=cfg_rec.compact_delete_only
+            )
+            self.assertEqual(b_rec.requests[1]["body"]["messages"], direct_msgs)
+            self.assertEqual(p_rec.state.metrics.context_compactions, 1)
+        finally:
+            p_rec.close()
+            b_rec.close()
+
+        # 3) HTTP 429 is treated as transient failure
+        self.assertTrue(dp._is_transient_failure(429, {"error": {"message": "rate limited"}}))
+
+    def test_132_seed_preservation_in_single_stream_direct_fallback(self):
+        """T-SEED: single_stream_direct_fallback preserves caller `seed` and logs `seed_forwarded`."""
+        b1 = MockBackend(handler=lambda body, i: make_completion(content="seeded answer"))
+        proxy = RunningProxy(dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            st1, r1 = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling-direct", "messages": [{"role": "user", "content": "hi"}], "seed": 987654},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(b1.requests[0]["body"].get("seed"), 987654)
+            self.assertTrue(r1["dunno_meta"]["seed_forwarded"])
+
+            st2, r2 = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling-direct", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st2, 200)
+            self.assertNotIn("seed", b1.requests[1]["body"])
+            self.assertFalse(r2["dunno_meta"]["seed_forwarded"])
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_133_small_cap_thinking_budget_guard_exact_formula(self):
+        """Small-cap <1024 max_tokens guard attaches exact thinking_budget; >=1024 and explicit callers untouched."""
+        b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
+        p_min = RunningProxy(
+            dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", proxy_minimal_mode=True)
+        )
+        p_gen = RunningProxy(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                model_profile="generic",
+                backend=b1.url,
+                engine_has_0079="0",
+                supports_thinking_budget=False,
+                proxy_minimal_mode=True,
+            )
+        )
+        p_off = RunningProxy(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                backend=b1.url,
+                engine_has_0079="1",
+                proxy_minimal_mode=True,
+                small_cap_think_guard=False,
+            )
+        )
+        try:
+            cases = [
+                ({"max_tokens": 256}, 115),
+                ({"max_tokens": 512}, 230),
+                ({"max_tokens": 800}, 360),
+                ({"max_tokens": 192}, 64),
+                ({"max_tokens": 128}, 32),
+                ({"max_completion_tokens": 512}, 230),
+                ({"max_tokens": 1024}, None),
+                ({"max_tokens": 4096}, None),
+                ({"max_tokens": 512, "thinking_budget": 77}, 77),
+                ({"max_tokens": 256, "reasoning_effort": "none"}, None),
+            ]
+            for extra, expected_tb in cases:
+                before_n = len(b1.requests)
+                req = {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], **extra}
+                st, _ = p_min.post_json("/v1/chat/completions", req)
+                self.assertEqual(st, 200)
+                sent = b1.requests[before_n]["body"]
+                self.assertEqual(sent.get("thinking_budget"), expected_tb, f"Failed for {extra}: sent={sent}")
+
+            # Direct fallback (-direct) also applies small-cap guard
+            before_d = len(b1.requests)
+            st_d, _ = p_min.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling-direct", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 512},
+            )
+            self.assertEqual(st_d, 200)
+            self.assertEqual(b1.requests[before_d]["body"].get("thinking_budget"), 230)
+
+            # Non-thinking-budget backend untouched
+            before_g = len(b1.requests)
+            st_g, _ = p_gen.post_json(
+                "/v1/chat/completions",
+                {"model": "generic-llm", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 256},
+            )
+            self.assertEqual(st_g, 200)
+            self.assertNotIn("thinking_budget", b1.requests[before_g]["body"])
+
+            # Explicitly disabled via DUNNO_SMALL_CAP_THINK_GUARD=0 untouched
+            before_off = len(b1.requests)
+            st_off, _ = p_off.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 256},
+            )
+            self.assertEqual(st_off, 200)
+            self.assertNotIn("thinking_budget", b1.requests[before_off]["body"])
+        finally:
+            p_min.close()
+            p_gen.close()
+            p_off.close()
+            b1.close()
+
+    def test_134_structured_json_safe_and_delete_only_compaction(self):
+        """T-JSON: 100/100 JSON observations stay valid across L1/L2/L3; delete-only inserts 0 marker tokens."""
+        # 1) 100 diverse JSON tool observations across L1, L2, L3 (ANSI, Unicode, tracebacks, split head/tail)
+        samples: List[Dict[str, Any]] = []
+        for i in range(100):
+            if i % 3 == 0:
+                obs = {
+                    "returncode": 1,
+                    "output": (
+                        f"\x1b[31mRunning suite {i} 🚀\x1b[0m\n"
+                        + "".join(f"test_case_{k} ... ok\n" for k in range(260))
+                        + f"AssertionError: expected {i + 1} got {i}\n"
+                        + f"FAILED tests/test_mod_{i}.py::test_edge\n"
+                    ),
+                    "exception_info": f"exit_status=1 on run {i}",
+                    "seconds_left": 2400 - i,
+                    "pipeline_rc": 1,
+                }
+            elif i % 3 == 1:
+                obs = {
+                    "returncode": 0,
+                    "output_head": f"HEAD_{i}\n" + ("alpha line \"quoted\" \\\\ path\n" * 160),
+                    "output_tail": ("beta line\n" * 160) + f"--- FAIL: TestGo_{i}\n",
+                    "elided_chars": 5000,
+                    "warning": "Output too long.",
+                    "seconds_left": 1800 - i,
+                }
+            else:
+                obs = {
+                    "returncode": 2,
+                    "output": f"Start {i}\n" + ("verbose log line with unicode λ=42\n" * 200) + f"ERROR: boom_{i}\n",
+                    "seconds_left": 900 - i,
+                }
+            samples.append(obs)
+
+        for lvl in (1, 2, 3):
+            for idx, obs in enumerate(samples):
+                raw = json.dumps(obs, indent=2, ensure_ascii=False)
+                msg = {"role": "tool", "tool_call_id": f"t_{idx}", "content": raw}
+                nm, freed = dp._compact_single_message(msg, lvl, structured=True, delete_only=False)
+                self.assertGreater(freed, 0, f"Expected savings at level {lvl} sample {idx}")
+                parsed = json.loads(nm["content"])
+                self.assertEqual(parsed["returncode"], obs["returncode"])
+                self.assertEqual(parsed["seconds_left"], obs["seconds_left"])
+                if "exception_info" in obs:
+                    self.assertEqual(parsed["exception_info"], obs["exception_info"])
+                if "pipeline_rc" in obs:
+                    self.assertEqual(parsed["pipeline_rc"], obs["pipeline_rc"])
+                if "warning" in obs:
+                    self.assertEqual(parsed["warning"], obs["warning"])
+                # Even at Level 3, failure diagnosis survives!
+                if idx % 3 == 0:
+                    self.assertIn("AssertionError", parsed["output"])
+                elif idx % 3 == 2:
+                    self.assertIn(f"ERROR: boom_{idx}", parsed["output"])
+
+        # 2) Opt-in DUNNO_COMPACT_DELETE_ONLY=1: ZERO inserted marker tokens & pure deletion & valid JSON!
+        for idx, obs in enumerate(samples[:15]):
+            raw = json.dumps(obs, indent=2, ensure_ascii=False)
+            msg = {"role": "tool", "tool_call_id": f"d_{idx}", "content": raw}
+            nm, freed = dp._compact_single_message(msg, 1, structured=True, delete_only=True)
+            self.assertGreater(freed, 0)
+            out_s = nm["content"]
+            self.assertNotIn("compacted", out_s)
+            # Verify valid JSON and untouched metadata
+            parsed = json.loads(out_s)
+            self.assertEqual(parsed["returncode"], obs["returncode"])
+            self.assertEqual(parsed["seconds_left"], obs["seconds_left"])
+            # For single-output observations, verify STRICT single contiguous pure deletion: out_s == raw[:a] + raw[b:]
+            if "output" in obs:
+                pref = 0
+                while pref < len(out_s) and raw[pref] == out_s[pref]:
+                    pref += 1
+                suf = 0
+                while suf < (len(out_s) - pref) and raw[len(raw) - 1 - suf] == out_s[len(out_s) - 1 - suf]:
+                    suf += 1
+                self.assertEqual(pref + suf, len(out_s), "Delete-only compaction inserted non-source bytes!")
+
+        # 3) Plain multiline delete-only compaction inserts 0 markers; single giant line skips without hard overflow
+        plain_multi = "".join(f"line_{k:04d} payload text\n" for k in range(300))
+        c_plain, f_plain = dp._compact_text_payload(plain_multi, 3000, 1000, 800, structured=False, delete_only=True)
+        self.assertGreater(f_plain, 0)
+        self.assertNotIn("compacted", c_plain)
+        self.assertTrue(plain_multi.startswith(c_plain[:500]))
+        self.assertTrue(plain_multi.endswith(c_plain[-500:]))
+
+        giant_single_line = "X" * 5000
+        c_skip, f_skip = dp._compact_text_payload(giant_single_line, 3000, 1000, 800, structured=False, delete_only=True, force_hard_overflow=False)
+        self.assertEqual(f_skip, 0)
+        self.assertEqual(c_skip, giant_single_line)
+
+        # 4) String-aware trailing-comma repair does NOT mutate commas inside quoted strings!
+        raw_tc = '{"command": "python3 -c \'x = [1, ]\'",}'
+        repaired_dict, was_rep = dp.repair_tool_call_json(raw_tc)
+        self.assertTrue(was_rep)
+        self.assertEqual(repaired_dict, {"command": "python3 -c 'x = [1, ]'"})
+
+    def test_135_sse_truncated_json_eof_rejected_and_valid_terminal_without_done_accepted(self):
+        """T-SSE: Never return HTTP 200 tool_calls on truncated/unparseable JSON or premature EOF."""
+        # 1) Unclosed bash tool-call JSON + malformed SSE frame + premature EOF -> MUST return 502 (never 200!)
+        trunc_chunk = {
+            "id": "chatcmpl-trunc",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_trunc",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": '{"command": "pytest tests/test_foo.py'},
+                    }],
+                },
+            }],
+        }
+        b_trunc = MockBackend(handler=lambda body, i: ("sse", [trunc_chunk, b"data: {malformed_frame_cut\n\n"]))
+        p_trunc = RunningProxy(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                backend=b_trunc.url,
+                engine_has_0079="1",
+                proxy_minimal_mode=True,
+                upstream_retry_once=False,
+            )
+        )
+        try:
+            msgs = [{"role": "system", "content": "SYS_SSE"}, {"role": "user", "content": "SSE EOF test"}]
+            for i in range(22):
+                msgs.append({"role": "tool", "tool_call_id": f"s{i}", "content": f"S{i}_" + ("Z" * 35000)})
+            fp = dp.conversation_fingerprint(msgs, attempt_id="sse-eof")
+            st, resp = p_trunc.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]},
+                headers={"X-Dunno-Attempt-Id": "sse-eof"},
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(resp["error"]["type"], "truncated_tool_call_stream")
+            # Atomic commit guarantee: failed SSE truncation MUST NOT commit compaction watermarks!
+            self.assertEqual(p_trunc.state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+        finally:
+            p_trunc.close()
+            b_trunc.close()
+
+        # 2) Truncated JSON even WITH finish_reason="tool_calls" + [DONE] -> still rejected (502), retried cleanly!
+        def _trunc_then_ok(body, i):
+            if i == 0:
+                bad_fin = {
+                    "id": "chatcmpl-badfin",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": '{"command": "unclosed'},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                }
+                return ("sse", [bad_fin, "[DONE]"])
+            # Second call: valid terminal finish_reason="tool_calls" WITHOUT [DONE] -> MUST succeed 200!
+            good_no_done = {
+                "id": "chatcmpl-good",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_ok",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command": "git status"}'},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+            }
+            return ("sse", [good_no_done])
+
+        b_rec = MockBackend(handler=_trunc_then_ok)
+        p_rec = RunningProxy(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                backend=b_rec.url,
+                engine_has_0079="1",
+                proxy_minimal_mode=True,
+                upstream_retry_once=True,
+            )
+        )
+        try:
+            st, resp = p_rec.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": "check"}], "tools": [BASH_TOOL]},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b_rec.requests), 2)
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(args["command"], "git status")
+        finally:
+            p_rec.close()
+            b_rec.close()
 
 
 if __name__ == "__main__":

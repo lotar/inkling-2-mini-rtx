@@ -1,8 +1,8 @@
-# DUNNO Engine `1.0.1` — Recommended Environment Configuration
+# DUNNO Engine `1.0.2` — Recommended Environment Configuration
 
-Empirically verified, copy-pasteable configurations for our winning default **DUNNO Minimal (`max`, `210K`)**: **DUNNO Engine `1.0.1`** ([`patches/`](patches/), ordered SM120 + DUNNO patches `0062`–`0085` excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0003`) + **`proxy/dunno_proxy.py`** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
+Empirically verified, copy-pasteable configurations for our winning default **DUNNO Minimal (`max`, `210K`)**: **DUNNO Engine `1.0.2`** ([`patches/`](patches/), ordered SM120 + DUNNO patches `0062`–`0085` excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0004` on `ashhart/TensorFold@40c4595f9`) + **`proxy/dunno_proxy.py`** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `DUNNO_COMPACT_STRUCTURED=1`, `DUNNO_SMALL_CAP_THINK_GUARD=1`, `MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
 
-> **Environment Variable Compatibility:** `DUNNO_*` is the primary environment variable namespace across every DUNNO Engine `1.0.1` config, script, and container. The engine's startup bridge (`0082`) also continues to honor legacy `TF_*` / `TENSORFOLD_*` variables as a fallback if a caller has not migrated yet (`DUNNO_*` always takes precedence).
+> **Environment Variable Compatibility:** `DUNNO_*` is the primary environment variable namespace across every DUNNO Engine `1.0.2` config, script, and container. The engine's startup bridge (`0082`) also continues to honor legacy `TF_*` / `TENSORFOLD_*` variables as a fallback if a caller has not migrated yet (`DUNNO_*` always takes precedence).
 
 **Unified Single-Weight Architecture:** **1× RTX 5090 (32 GB)**, **1× RTX PRO 6000 Blackwell (96 GB) / Colab G4**, and **Apple Silicon Mac (Metal 4)** all serve **single-weight `Inkling-2-Mini-Derisked` ONLY** (with its matched `incoai/Inkling-2-Mini-DFlash2` draft head). No dual-checkpoint ensembling is required or recommended for production deployment.
 
@@ -14,7 +14,7 @@ All SM120 kernel optimizations listed below were verified on real Blackwell hard
 
 | Mode | Recommended For | Key Trade-Offs |
 |---|---|---|
-| **DUNNO Minimal (`PROXY_MINIMAL_MODE=1`, `REASONING_EFFORT=max`, `0069` OFF)** *(Release `1.0.1` Default)* | Production coding agents, SWE-bench / long trajectories, IDE/CLI agents, and zero-overhead daily serving across RTX 5090, RTX PRO 6000, Colab G4, and Apple Silicon Metal | Transparent 1-stream pass-through + live-calibrated `210K` watermark-quantized stale-reasoning compaction (`DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, nested `wm1 >= wm2 >= wm3`, preserving `msgs[0]` & first non-empty user prompt) + `min_p`/`top_p` BV guardrail (`MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`) + uniform `T=1.0` (`0069` OFF) + exact `39/51` numerics defaults + `0 B` inference SSD writes (`--prompt-cache-disk` OFF). Achieved **`39/51 (76.47%)`** (`39/49 = 79.59%` solvable excluding `teleport-7744f72c` & `flipt-c188284f` uncached Go modules in `no-network` containers; `14/15 = 93.3%` Stratified-15; `51/51` parity; `0` infra fails; `96.14%` KV hit; disclosed `command_timeout=300s`) on SWE-bench Pro V2 `HARD-51`. |
+| **DUNNO Minimal (`PROXY_MINIMAL_MODE=1`, `REASONING_EFFORT=max`, `0069` OFF)** *(Release `1.0.2` Default)* | Production coding agents, SWE-bench / long trajectories, IDE/CLI agents, and zero-overhead daily serving across RTX 5090, RTX PRO 6000, Colab G4, and Apple Silicon Metal | Transparent 1-stream pass-through + attempt-isolated `210K` watermark-quantized stale-reasoning compaction (`X-Dunno-Attempt-Id`, atomic rollback, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, JSON-safe `DUNNO_COMPACT_STRUCTURED=1`, opt-in `DUNNO_COMPACT_DELETE_ONLY=0`, nested `wm1 >= wm2 >= wm3`) + small-cap `<1024` `thinking_budget` guard (`DUNNO_SMALL_CAP_THINK_GUARD=1`) + `seed` forwarding + SSE partial-JSON EOF `502` guard + `min_p`/`top_p` BV guardrail (`MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`) + uniform `T=1.0` (`0069` OFF) + KL-proven Blackwell defaults (`B_ring` on 5090, `R`/`B_both` all-BF16 on 6000) + `0 B` inference SSD writes (`--prompt-cache-disk` OFF). Achieved **`39/51 (76.47%)`** (`39/49 = 79.59%` solvable excluding `teleport-7744f72c` & `flipt-c188284f` uncached Go modules in `no-network` containers; `14/15 = 93.3%` Stratified-15; `51/51` parity; `0` infra fails; `96.14%` KV hit; disclosed `command_timeout=300s`) on SWE-bench Pro V2 `HARD-51`, and **`97/100` clean (`5/5` `#09`, `0` timeouts)** on 5-seed `pi20-bench` (`B_ring`). |
 | **Opt-in Consensus (`PROXY_MINIMAL_MODE=0` / `--consensus-mode`, `ALLOW_ARBITER=0`)** | Closed-book math/logic verification (`run_python`), or optional multi-sample Quorum-2 bash consensus | Enables 4-tier routing, Quorum-2 consensus with anti-loop escape (`DISABLE_STUCK_QUORUM=1`), and `run_python` verification (`69/72` on General-72, `10/12 = 54/56` Suite 12 on 6000, `21/24` Disjoint-Val24; M5 Max Metal `70/72` Inkling-2-Mini / `71/72` Qwen4 Base / `68/72` Cyber-Frost). On `mac-metal`, uses serial `N=2` (`CONSENSUS_MAX_PARALLEL=1`) and skips `logprobs=True` for `qwen4_moe`. |
 | **Direct Engine (`docker-compose.direct.yml` or `<model>-direct`)** | Zero proxy hop (pure `dunno` engine only, `max` or `auto`) | Lowest single-call latency (`35/51` Direct `auto` HARD-51, `5/6 = 37/38` CORE6 in `16.4m` on 6000); no `210K` stale-reasoning compaction. |
 
@@ -52,9 +52,12 @@ Key capabilities in the ordered stack:
 
 ```bash
 # --- Memory & Shared Paged KV (32 GB VRAM + Host RAM Spill) ---
-# Exact verified 39/51 numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
-# Opt-in higher-precision KV: RING_KV_BF16=1 (+86 MB/slot for 40 sliding rings, patch 0083) or FULL_KV_BF16=1 (+4.16 GB/slot).
-# Lossy opt-in speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — see Section 6B before opting in.
+# KL-proven RTX 5090 Exact Default (`B_ring`: RING_KV_BF16=1, rest 0):
+#   #1 KL (2.94e-4 Med KL0, 0.046 Max MKL, 16/16 P16), +2.70 GiB 262K boot margin (40/48 visits BF16),
+#   #1 5-seed pi20-bench (97/100 clean, 5/5 #09, 0 timeouts).
+# Opt-in FAST_FP8 (`C_ring`) speed preset: set ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1 (keeping RING_KV_BF16=1,
+#   FULL_KV_BF16=0, FOUROVERSIX=0) for 22.0K cold prefill (+60.8%), 297.5 tok/s c=1, 494.3 tok/s c=4 (+13.1%),
+#   and +3.31 GiB WDDM-safe 262K boot margin. Always keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
 DUNNO_MEMORY_RESERVE_GIB=0.5
 DUNNO_INKLING2_EMBED_HOST=1
 DUNNO_INKLING2_KV_HOST_GIB=38
@@ -65,7 +68,7 @@ DUNNO_INKLING2_SLOT_PAGES=0
 DUNNO_INKLING2_HOST_ASYNC_DMA=1
 DUNNO_INKLING2_HOST_HOT_SLOT=1
 DUNNO_INKLING2_FULL_KV_BF16=0
-DUNNO_INKLING2_RING_KV_BF16=0
+DUNNO_INKLING2_RING_KV_BF16=1
 DUNNO_INKLING2_ATTN_FP8=0
 DUNNO_INKLING2_ATTN_FP8_TC=0
 DUNNO_INKLING2_PREFILL_TC=0
@@ -73,7 +76,7 @@ DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0
 DUNNO_REASONING_FIELD=both
 DUNNO_INKLING2_THINK_WARN_MAX=32768
 
-# --- SM120 Calibrated Speculative Cost Curve (RTX 5090 Measured Exact) ---
+# --- SM120 Calibrated Speculative Cost Curve (RTX 5090 Measured; ATTN_FP8=0 recalibration tracked alongside v1.0.2) ---
 # IMPORTANT: Leave DUNNO_INKLING2_DRAFT_CONFIDENCE UNSET (setting it disables vcap).
 DUNNO_INKLING2_COST_PROFILE=sm120
 DUNNO_INKLING2_SHARED_COSTS=1
@@ -129,6 +132,9 @@ export PROXY_MINIMAL_MODE=1
 export CONTEXT_COMPACT=1
 export CONTEXT_COMPACT_TOKEN_LIMIT=210000
 export DUNNO_COMPACT_MIN_YIELD_CHARS=24000
+export DUNNO_COMPACT_STRUCTURED=1
+export DUNNO_COMPACT_DELETE_ONLY=0
+export DUNNO_SMALL_CAP_THINK_GUARD=1
 export MIN_P_BV_GUARD=1
 export BV_SAFE_TOP_K=64
 export CONTEXT_WINDOW=262144
@@ -157,14 +163,14 @@ python3 proxy/dunno_proxy.py \
 
 ```bash
 # --- Memory & Full-VRAM Shared Paged KV (96 GB VRAM) ---
-# Exact verified 39/51 numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
-# Opt-in higher-precision KV: RING_KV_BF16=1 (40 sliding rings BF16, patch 0083) or FULL_KV_BF16=1 (8 global caches BF16).
-# Lossy opt-in speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — see Section 6B before opting in.
+# KL-proven RTX PRO 6000 All-BF16 Reference Default (`R` / `B_both`: FULL_KV_BF16=1, RING_KV_BF16=1, rest 0):
+#   Exact 0.000e+00 reference KL across all 48 attention visits (8 global + 40 sliding rings in BF16) with >55 GiB headroom.
+# Opt-in FAST_FP8 speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0; keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
 DUNNO_MEMORY_RESERVE_GIB=4
 DUNNO_INKLING2_SHARED_KV=1
 DUNNO_INKLING2_KV_HOST_GIB=0
-DUNNO_INKLING2_FULL_KV_BF16=0
-DUNNO_INKLING2_RING_KV_BF16=0
+DUNNO_INKLING2_FULL_KV_BF16=1
+DUNNO_INKLING2_RING_KV_BF16=1
 DUNNO_INKLING2_ATTN_FP8=0
 DUNNO_INKLING2_ATTN_FP8_TC=0
 DUNNO_INKLING2_PREFILL_TC=0
@@ -225,6 +231,9 @@ export PROXY_MINIMAL_MODE=1
 export CONTEXT_COMPACT=1
 export CONTEXT_COMPACT_TOKEN_LIMIT=210000
 export DUNNO_COMPACT_MIN_YIELD_CHARS=24000
+export DUNNO_COMPACT_STRUCTURED=1
+export DUNNO_COMPACT_DELETE_ONLY=0
+export DUNNO_SMALL_CAP_THINK_GUARD=1
 export MIN_P_BV_GUARD=1
 export BV_SAFE_TOP_K=64
 export CONTEXT_WINDOW=262144
@@ -254,7 +263,7 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 ```
 
 - `inkling2-mini-derisked.env`: `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `DUNNO_INKLING2_ANSWER_TEMP` unset, `--prompt-cache-gib 8`, `--prompt-cache-disk` OFF (`0 B` SSD writes).
-- `cyber-frost-35b.env` & `qwen4-35b-a3b-base.env`: `WEIGHTS_GIB="30"` (actual `25–27 GiB` footprint), `REASONING_EFFORT="xhigh"`, `PROXY_MINIMAL_MODE="1"`, `qwen4_moe` skips implicit `logprobs=True` (zero HTTP 400 retries).
+- `cyber-frost-35b.env` & `qwen4-35b-a3b-base.env`: `WEIGHTS_GIB="30"` (actual `25–27 GiB` footprint), `REASONING_EFFORT="xhigh"`, `PROXY_MINIMAL_MODE="1"`, `qwen4_moe` skips implicit `logprobs=True` (zero HTTP 400 retries). In `v1.0.2` (`0004`), `DUNNO_QWEN4_METAL_PROJECTION` / `TF_QWEN4_METAL_PROJECTION` defaults to `auto` (`wide` on Apple Silicon **Ultra**, `scalar` on **Base / Pro / Max**; override with `scalar`, `wide`, or `auto`).
 
 > **Note:** Leave `SECONDARY_BACKEND` / `--secondary-backend` unset so `dunno_proxy.py` runs in single-weight `Inkling-2-Mini-Derisked` mode (`dual_checkpoint_enabled=false`). Use `"model": "Inkling-2-Mini-Derisked-direct"` on any request to bypass proxy consensus and stream straight from the `dunno` engine.
 
@@ -265,6 +274,7 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 | Parameter | RTX 5090 (32 GB, 170 SMs) | RTX PRO 6000 (96 GB, 188 SMs) | Reason |
 |---|---|---|---|
 | `DUNNO_INKLING2_KV_HOST_GIB` / `EMBED_HOST` | `38` / `1` | `0` / unset | 5090 spills cold KV & embeddings to host RAM; 6000 holds full KV in 96 GB VRAM |
+| `FULL_KV_BF16` / `RING_KV_BF16` | `0` / `1` (`B_ring`) | `1` / `1` (`R` / `B_both`) | `B_ring` gives `#1` KL (`2.94e-4`) + `+2.70 GiB` 262K margin on 32 GB 5090; all-BF16 `R` gives `0.000e+00` KL with `>55 GiB` headroom on 96 GB 6000 |
 | `DUNNO_INKLING2_PDL` | `0` | `1` | `PDL=1` wins `+2.5–3.4%` on 6000 (`SPLIT_DOWN=0`); interacts negatively with `SPLIT_DOWN=1` on 5090 |
 | `DUNNO_NVFP4_SPLIT_DOWN` | `1` | unset (`0`) | 5090 (`170 SMs`) benefits from split-down |
 | `DUNNO_INKLING2_PROMPT_ROWS` | `4096` | `8192` | `8192` yields `+9.3%` 128K prefill on 96 GB 6000 without VRAM pressure |
@@ -287,19 +297,22 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 | `ALLOW_ARBITER` | `0` | Uncached 3-way LLM arbiter added latency without net accuracy gain; splits resolve deterministically in `0.00s`. |
 | `DUNNO_INKLING2_ANSWER_TEMP` | **UNSET** | `0069` two-phase greedy answer temp is OFF by default in DUNNO Minimal (`max`) so thinking and answer share uniform `T=1.0`. |
 | `DUNNO_INKLING2_KV_DISK_DIR` / `--prompt-cache-disk` | **UNSET / OFF** | Keeps inference SSD writes at `0 B` by default (opt-in only if cold-restart NVMe persistence is explicitly needed). |
+| `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX` | `0` | Regressed BOTH cold prefill speed (`-6.0%` to `-9.1%`) and KL (`Med KL0` `1.02e-3 → 3.95e-3`) on live RTX 5090 `sm_120` hardware. |
 | `DUNNO_INKLING2_OP_PROFILE` / `*_TRACE` / `*_CHECK` | **UNSET** | Diagnostic / parity-check hooks only; keep unset in production. |
 
 ---
 
-## 6B. Numerics Provenance & Opt-In Precision / Lossy Speed Profiles
+## 6B. Numerics Provenance & Opt-In Precision / `FAST_FP8` Speed Profiles (`v1.0.2`)
 
-All shipped CUDA defaults (`rtx5090/`, `rtx6000/`, `colab/dunno_colab_g4.sh`) are strictly aligned to the **exact verified `39/51` SWE-bench Pro V2 numerics** (`--kv-cache fp8`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_RING_KV_BF16=0`, `DUNNO_INKLING2_ATTN_FP8=0`, `DUNNO_INKLING2_ATTN_FP8_TC=0`, `DUNNO_INKLING2_PREFILL_TC=0`), which preserve **exact BF16 attention weights** and **exact expert activations** with e4m3 KV across all 48 visits.
+Shipped CUDA defaults in `v1.0.2` are backed by our hardened 8-config Blackwell KL matrix (`16` prompts spanning `46–28,696` prompt tokens, `160–190` ordered `reasoning_content + content` logprob steps/prompt) and **300-run 5-seed `pi20-bench`** head-to-head audit (see [`BENCHMARKS.md`](BENCHMARKS.md#1c-blackwell-rtx-5090-8-config-kl-matrix--300-run-5-seed-pi20-bench-v102-defaults)):
 
-| Profile | Key Flags | KV Precision | Attention Weights | Expert Activations | Cost / Gate |
+| Profile | Key Flags `(F,R,A8,TC,PF,4o6)` | KV Precision | Attention / Experts | 262K Boot Margin (RTX 5090) | Measured KL / Coding / Speed Role |
 |---|---|---|---|---|---|
-| **Verified `39/51` Exact Default (`A`)** | `FULL_KV_BF16=0`, `RING_KV_BF16=0`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0` | e4m3 on all 48 visits | **Exact BF16** | **Exact BF16** | Shipped default across 5090, 6000 & Colab G4 |
-| **Opt-in BF16 Sliding Rings (`0083`)** | `DUNNO_INKLING2_RING_KV_BF16=1` | 40 sliding rings **BF16**, 8 global e4m3 | **Exact BF16** | **Exact BF16** | **`+86 MB`/slot** (`PROMPT_RING=1`); removes 40/48 KV quant sites at ~2% of `FULL_KV_BF16` cost |
-| **Opt-in BF16 Global KV (`B`)** | `DUNNO_INKLING2_FULL_KV_BF16=1` (optional `+ RING_KV_BF16=1`) | 8 global **BF16** (+ optional 40 rings BF16) | **Exact BF16** | **Exact BF16** | `+4.16 GB`/slot at 262K (`FULL_KV_BF16=1`) |
-| **Opt-in Lossy Speed Profile (`C`)** | `DUNNO_INKLING2_ATTN_FP8=1`, `DUNNO_INKLING2_ATTN_FP8_TC=1`, `DUNNO_INKLING2_PREFILL_TC=1` | e4m3 / BF16 | **Lossy** per-tensor FP8 copies (BF16 originals freed) | **Lossy** W4A4 prefill (`amax/6` default; set `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` with `0083` for checkpoint-declared `fouroversix_mae`) | **NEVER a silent default** — gate against `R` / `A` with `benchmarks/verify_numerics_kl.py` first |
+| **RTX PRO 6000 Default (`R` / `B_both`)** | `FULL_KV_BF16=1`, `RING_KV_BF16=1`, rest `0` `(1,1,0,0,0,0)` | **All 48 visits BF16** (8 global + 40 sliding rings) | **Exact BF16** | OOM on 32 GB 5090; **`>55 GiB` headroom on 96 GB 6000** | Exact `0.000e+00` KL reference — shipped default on `rtx6000/` & `colab/dunno_colab_g4.sh` |
+| **RTX 5090 Exact Default (`B_ring`)** | `FULL_KV_BF16=0`, **`RING_KV_BF16=1`**, rest `0` `(0,1,0,0,0,0)` | 40 sliding rings **BF16**, 8 global e4m3 | **Exact BF16** | **`+2.70 GiB`** (`6.89` vs `4.19 GiB`/win; WDDM-safe) | **`#1` KL (`2.94e-4` Med KL0, `0.046` Max MKL, `16/16` P16)** & **`#1` 5-seed `pi20` (`97/100` clean, `5/5` `#09`, `0` timeouts)** — shipped default on `rtx5090/` |
+| **`v1.0.1` e4m3 Baseline (`A`)** | All 6 flags `0` `(0,0,0,0,0,0)` | e4m3 on all 48 visits | **Exact BF16** | `+3.67 GiB` | `5.97e-4` Med KL0, `14/16` P16, `95/100` `pi20` clean (`39/51` HARD-51 baseline) |
+| **Opt-in `FAST_FP8` WDDM-Safe (`C_ring`)** | `FULL_KV_BF16=0`, **`RING_KV_BF16=1`**, `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1`, `FOUROVERSIX=0` `(0,1,1,1,1,0)` | 40 sliding rings **BF16**, 8 global e4m3 | FP8 attn weights + W4A4 prefill | **`+3.31 GiB`** (4.8× `V100`'s `+0.69 GiB`) | **Fastest overall:** **`22,014 tok/s`** cold prefill (`+60.8%`), **`297.5 tok/s`** `c=1`, **`494.3 tok/s`** `c=4` (`+13.1%`), `2.30e-3` Med KL0, `0.141` Max MKL |
+| **Historical `v1.0.0` Fast-FP8 (`V100`)** | `FULL_KV_BF16=1`, `RING_KV_BF16=0`, `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1`, `FOUROVERSIX=0` `(1,0,1,1,1,0)` | 8 global BF16, 40 rings e4m3 | FP8 attn weights + W4A4 prefill | `+0.69 GiB` (tight on WDDM) | `21,674 tok/s` cold prefill, `293.9` `c=1`, `494.0` `c=4`, `1.02e-3` Med KL0, `94/100` `pi20` clean (`p = 1.000` vs `A`) |
+| **Rejected `FOUROVERSIX=1`** | `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` | — | W4A4 `fouroversix_mae` | — | **Keep `0`:** regressed both cold prefill (`-6%` to `-9%`) and KL (`Med KL0` `3.95e-3`) on live RTX 5090 `sm_120` |
 
-> **Lossy Opt-In Policy:** Engine source explicitly labels `ATTN_FP8` `"lossy, opt-in"` (`mini_model.zig`), and `PREFILL_TC=1` quantizes prompt expert activations to W4A4 (naive `amax/6` unless `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` is enabled with patch `0083`). Never enable these silently in default profiles; verify with `python3 benchmarks/verify_numerics_kl.py` (pass criterion vs all-BF16 reference `R`: median first-token KL `< 1e-3` nats and `≥ 10/12` 16-token greedy prefix match).
+> **Hardened KL Gate (`benchmarks/verify_numerics_kl.py`):** In `v1.0.2`, `verify_numerics_kl.py` extracts ordered `logprobs.reasoning_content + logprobs.content` (never silently dropping thinking tokens), defaults to `--reasoning-effort medium --max-tokens 192 --min-steps 64`, and rejects any prompt with `< 64` logprob steps. Pass criterion vs all-BF16 reference `R`: median first-token KL `< 1e-3` nats and `≥ 10/12` (`83.3%`) 16-token greedy prefix match.

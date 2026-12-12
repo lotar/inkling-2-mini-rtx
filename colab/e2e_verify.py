@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End Verification Suite for DUNNO 1.0.1 (Deep Unified Neural Network Optimizer) + DUNNO Proxy.
+End-to-End Verification Suite for DUNNO 1.0.2 (Deep Unified Neural Network Optimizer) + DUNNO Proxy.
 
 Reads configuration strictly from environment variables (no hardcoded keys or IPs):
   BASE_URL       Proxy base URL (default: http://127.0.0.1:8888)

@@ -19,7 +19,15 @@ class PilotRunnerTests(unittest.TestCase):
         self.root = self.parent / "benchmark checkout"
         tooling = self.root / "v2" / "tooling"
         tooling.mkdir(parents=True)
-        (tooling / "host_mini_swe.py").touch()
+        # Patched host_mini_swe.py stub (contains required DUNNO try/finally + wall_time_limit_seconds markers)
+        (tooling / "host_mini_swe.py").write_text(
+            "# patched host_mini_swe stub\n"
+            "wall_time_limit_seconds = 2940\n"
+            "try:\n"
+            "    pass\n"
+            "finally:\n"
+            "    sandbox.cancel()\n"
+        )
         self.harbor = self.root / ".venv" / "bin" / "harbor"
         self.harbor.parent.mkdir(parents=True)
         self.harbor.write_text(
@@ -91,6 +99,32 @@ class PilotRunnerTests(unittest.TestCase):
         result = self.launch(script)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Expected mini_local.yaml", result.stderr)
+
+    def test_unpatched_host_mini_swe_fails_loudly(self):
+        (self.root / "v2" / "tooling" / "host_mini_swe.py").write_text("# unpatched upstream stub\n")
+        result = self.launch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is unpatched", result.stderr)
+        self.assertIn("host_mini_swe_try_finally.patch", result.stderr)
+
+    def test_prefers_host_mini_swe_patched_module_when_present(self):
+        (self.root / "v2" / "tooling" / "host_mini_swe.py").write_text("# unpatched upstream\n")
+        (self.root / "v2" / "tooling" / "host_mini_swe_patched.py").write_text(
+            "wall_time_limit_seconds = 2940\ntry:\n    pass\nfinally:\n    sandbox.cancel()\n"
+        )
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, args, _ = json.loads(result.stdout)
+        self.assertIn("host_mini_swe_patched:HostMiniSweAgent", args)
+        self.assertIn("yaml_sha256=", result.stderr)
+        self.assertIn("prompt_cache_disk=OFF", result.stderr)
+
+    def test_allow_unpatched_explicit_override(self):
+        (self.root / "v2" / "tooling" / "host_mini_swe.py").write_text("# unpatched upstream\n")
+        self.env["ALLOW_UNPATCHED_HOST_MINI_SWE"] = "1"
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING: running unpatched", result.stderr)
 
 
 if __name__ == "__main__":

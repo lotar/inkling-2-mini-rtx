@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Comprehensive, reproducible 7-test benchmark & verification suite for DUNNO 1.0.1:
+Comprehensive, reproducible 7-test benchmark & verification suite for DUNNO 1.0.2:
   1. Multi-turn KV reuse (cache hit rate across 8-turn agentic coding sessions)
   2. Cold prefill throughput (4K .. 128K tok/s)
   3. Concurrent decode throughput (1 .. --max-streams)
@@ -1451,7 +1451,7 @@ assert is_match("a" * 24, "a*" * 12 + "b") is False
 
 def main() -> None:
     global MODEL_DEFAULT, MODEL_DIRECT
-    ap = argparse.ArgumentParser(description="7-test benchmark & verification suite for DUNNO 1.0.1.")
+    ap = argparse.ArgumentParser(description="7-test benchmark & verification suite for DUNNO 1.0.2.")
     ap.add_argument("--base-url", default=os.environ.get("BASE_URL", "http://127.0.0.1:8888"), help="Proxy base URL (default: http://127.0.0.1:8888)")
     ap.add_argument("--direct-url", default=os.environ.get("DIRECT_URL", ""), help="Optional direct engine URL (default: use --base-url with <model>-direct)")
     ap.add_argument("--model", default=os.environ.get("MODEL", "Inkling-2-Mini-Derisked"), help="Served model ID (default: Inkling-2-Mini-Derisked)")

@@ -1,5 +1,5 @@
 # Self-contained 1-command Docker recipe for 1x NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)
-# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.1 CUDA engine + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
+# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.2 CUDA engine (R / B_both all-BF16 KV default) + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
 # Single-weight default: Inkling-2-Mini-Derisked (0 B inference SSD writes; --prompt-cache-disk OFF by default)
 #
 # Quick start (Proxy Mode — default):
@@ -13,7 +13,7 @@
 
 services:
   dunno-engine:
-    image: ${IMAGE:-dunno-engine:1.0.1}
+    image: ${IMAGE:-dunno-engine:1.0.2}
     container_name: dunno-6000-engine
     restart: unless-stopped
     ipc: host
@@ -30,13 +30,13 @@ services:
       DUNNO_MEMORY_RESERVE_GIB: "${DUNNO_MEMORY_RESERVE_GIB:-4}"
       CUDA_CACHE_PATH: "/cache/nv"
       # --- Memory & All-VRAM Shared Paged KV (96 GB VRAM) ---
-      # Verified 39/51 exact numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
-      # Opt-in higher-precision KV: RING_KV_BF16=1 (40 sliding rings BF16, patch 0083) or FULL_KV_BF16=1 (8 global caches BF16).
-      # Opt-in lossy speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — never silent defaults.
+      # KL-proven RTX PRO 6000 All-BF16 Reference Default (`R` / `B_both`: FULL_KV_BF16=1, RING_KV_BF16=1, rest 0):
+      #   Exact 0.000e+00 reference KL across all 48 attention visits (8 global + 40 sliding rings in BF16) with >55 GiB VRAM headroom.
+      # Opt-in FAST_FP8 speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0; keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
       DUNNO_INKLING2_SHARED_KV: "1"
       DUNNO_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-0}"
-      DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-0}"
-      DUNNO_INKLING2_RING_KV_BF16: "${RING_KV_BF16:-0}"
+      DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-1}"
+      DUNNO_INKLING2_RING_KV_BF16: "${RING_KV_BF16:-1}"
       DUNNO_INKLING2_ATTN_FP8: "${DUNNO_INKLING2_ATTN_FP8:-0}"
       DUNNO_INKLING2_ATTN_FP8_TC: "${DUNNO_INKLING2_ATTN_FP8_TC:-0}"
       DUNNO_INKLING2_PREFILL_TC: "${DUNNO_INKLING2_PREFILL_TC:-0}"
@@ -152,6 +152,9 @@ services:
       CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
       CONTEXT_COMPACT_TOKEN_LIMIT: "${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
       DUNNO_COMPACT_MIN_YIELD_CHARS: "${DUNNO_COMPACT_MIN_YIELD_CHARS:-24000}"
+      DUNNO_COMPACT_STRUCTURED: "${DUNNO_COMPACT_STRUCTURED:-1}"
+      DUNNO_COMPACT_DELETE_ONLY: "${DUNNO_COMPACT_DELETE_ONLY:-0}"
+      DUNNO_SMALL_CAP_THINK_GUARD: "${DUNNO_SMALL_CAP_THINK_GUARD:-1}"
       MIN_P_BV_GUARD: "${MIN_P_BV_GUARD:-1}"
       BV_SAFE_TOP_K: "${BV_SAFE_TOP_K:-64}"
       CONTEXT_WINDOW: "${CONTEXT:-262144}"

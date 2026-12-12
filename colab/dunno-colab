@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On-demand Colab G4 controller for DUNNO 1.0.1 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K).
+# On-demand Colab G4 controller for DUNNO 1.0.2 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K).
 # Private access only: localhost:8888 SSH tunnel via official google-colab-cli + DUNNO_API_KEY.
 #
 # Usage:
@@ -13,7 +13,7 @@ set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [[ -z "${RELEASE_VERSION:-}" ]]; then
-  RELEASE_VERSION="1.0.1"
+  RELEASE_VERSION="1.0.2"
   if [[ -f "$BASE_DIR/../VERSION" ]]; then
     _v="$(tr -d '[:space:]' < "$BASE_DIR/../VERSION")"
     [[ -n "$_v" ]] && RELEASE_VERSION="$_v"

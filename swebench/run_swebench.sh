@@ -51,11 +51,47 @@ if [[ ! -f "$SCRIPT_DIR/mini_local.yaml" ]]; then
   exit 1
 fi
 
+_is_patched_host_mini_swe() {
+  local f="$1"
+  [[ -f "$f" ]] \
+    && grep -q "wall_time_limit_seconds" "$f" \
+    && grep -q "sandbox.cancel" "$f" \
+    && grep -q "finally:" "$f"
+}
+
+AGENT_SPEC=""
+if [[ -n "${HOST_MINI_SWE_MODULE:-}" ]]; then
+  AGENT_SPEC="${HOST_MINI_SWE_MODULE}:HostMiniSweAgent"
+elif _is_patched_host_mini_swe "$ROOT/v2/tooling/host_mini_swe_patched.py"; then
+  AGENT_SPEC="host_mini_swe_patched:HostMiniSweAgent"
+elif _is_patched_host_mini_swe "$ROOT/v2/tooling/host_mini_swe.py"; then
+  AGENT_SPEC="host_mini_swe:HostMiniSweAgent"
+elif [[ "${ALLOW_UNPATCHED_HOST_MINI_SWE:-0}" == "1" ]]; then
+  echo "[swebench-pro] WARNING: running unpatched host_mini_swe.py because ALLOW_UNPATCHED_HOST_MINI_SWE=1" >&2
+  AGENT_SPEC="host_mini_swe:HostMiniSweAgent"
+else
+  echo "ERROR: $ROOT/v2/tooling/host_mini_swe.py is unpatched (missing DUNNO try/finally + wall_time_limit_seconds + sandbox.cancel patch)." >&2
+  echo "Apply the patch first: git -C \"$ROOT\" apply \"$SCRIPT_DIR/host_mini_swe_try_finally.patch\"" >&2
+  echo "(Or set ALLOW_UNPATCHED_HOST_MINI_SWE=1 to explicitly bypass this safety gate.)" >&2
+  exit 1
+fi
+
 export OPENAI_API_BASE="${OPENAI_API_BASE:?Set OPENAI_API_BASE (e.g. http://127.0.0.1:8888/v1)}"
 export OPENAI_API_KEY="${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
 export PYTHONPATH="$ROOT/v2/tooling:${PYTHONPATH:-}"
 COMMAND_TIMEOUT="${COMMAND_TIMEOUT:-300}"
 unset DOCKER_DEFAULT_PLATFORM || true
+
+YAML_SHA256="$(
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$SCRIPT_DIR/mini_local.yaml" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$SCRIPT_DIR/mini_local.yaml" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$SCRIPT_DIR/mini_local.yaml"
+  fi
+)"
+echo "[swebench-pro] agent=$AGENT_SPEC command_timeout=$COMMAND_TIMEOUT concurrency=$CONC env=$ENV_TYPE yaml_sha256=${YAML_SHA256:0:16} prompt_cache_disk=OFF" >&2
 
 # Pre-pull linux/amd64 task images when running local Docker on arm64 Macs
 if [ "$ENV_TYPE" = "docker" ] && [ "$(uname -m)" = "arm64" ]; then
@@ -86,7 +122,7 @@ exec "$ROOT/.venv/bin/harbor" run \
   -p "$DATASET" \
   -e "$ENV_TYPE" \
   -n "$CONC" \
-  -a host_mini_swe:HostMiniSweAgent \
+  -a "$AGENT_SPEC" \
   -m "$MODEL" \
   --ak "config_file=$SCRIPT_DIR/mini_local.yaml" \
   --ak "command_timeout=$COMMAND_TIMEOUT" \

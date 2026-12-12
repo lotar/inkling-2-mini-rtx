@@ -1,26 +1,16 @@
-From 0dd1753d4f3bcc923ee126344ad2099dd3337e2a Mon Sep 17 00:00:00 2001
-From: DUNNO Engine Builder <dunno@local>
-Date: Fri, 11 Dec 2026 09:00:00 +0000
-Subject: [PATCH 1/2] metal: unified Inkling-2-Mini v6p.1 hygiene + Qwen4-35B NVFP4/Block-FP8 Metal 4 support
-
-Squashed linear Metal feature diff on top of upstream TensorFold ee3be612b94dc719e30a7c5faacfc18cd97d3955:
-- Qwen4-35B-A3B NVFP4 and Block-FP8 MoE support on Apple Silicon Metal 4
-- Inkling-2-Mini adaptive reasoning effort, suffix+DFlash2 speculation, and opt-in NVMe KV cache (default OFF)
-- Clean 0055/0079 auto engine hygiene (first_forced_at, reply-keep gate, bare end_message + general tool-call wrap, unconditional think_start, finite forced logprobs, internal chosen-token NLL)
----
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index 73a679255..3eb122595 100644
+index 033489b7d..eafdc2e43 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
-@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
+@@ -115,6 +115,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
  
- ## Unreleased
+ - Kernel contract: refreshed the stale sm_121 register records for DeepSeek x3ld and Qwen4 EXLR8 jobs to the values measured on GB10 (records only).
  
-+- Qwen4 on Metal: support 35B `qwen4_moe` safetensors routed experts in ModelOpt NVFP4 and Block-FP8 `[128,128]` (decode + expert-grouped prefill, unified-memory loading, `tensorfold plan`, 8192 default context), and accept official `Qwen/Qwen4-35B-A3B-FP8`'s pinned `tiktoken.model` digest when `tokenizer-compat/` matches pinned assets.
++- Qwen4 on Metal: support 35B `qwen4_moe` safetensors routed experts in ModelOpt NVFP4 and Block-FP8 `[128,128]` (decode + expert-grouped prefill, unified-memory loading, `dunno plan`, 8192 default context), and accept official `Qwen/Qwen4-35B-A3B-FP8`'s pinned `tiktoken.model` digest when `tokenizer-compat/` matches pinned assets.
 +
- - CUDA: opt-in complete-round attribution for speculative decoding (`TF_CUDA_ROUND_TRACE`), including MLX affine-4 group-64 prompt and verify projections, fused member descriptors, per-round stage/gap reports and a local one/four-stream decode recipe. Controlled off/on comparisons replay the same untraced policy costs and refuse mismatched workloads; unset diagnostic switches retain the serving path (#5263).
+ - Serving: opt-in `TENSORFOLD_PREFILL_BETWEEN=N` feeds a long prompt in whole prefill steps of at most N rows between decode rounds, within the prefill budget, so live streams keep decoding; off by default, tokens unchanged.
  
- - GLM on CUDA: the index scores keep NaN from a visible key, so the kernel contract's nonfinite gates pass on GB10; finite outputs are unchanged (#4377).
+ - Kernel contract: the Qwen4 DFlash2 Metal norm check compares NaNs by class like the other Metal contracts, so it passes on M5 Ultra; finite values still compared bit for bit.
 diff --git a/zig/build/inkling2_host.zig b/zig/build/inkling2_host.zig
 index 8904efa6a..ad4955ec2 100644
 --- a/zig/build/inkling2_host.zig
@@ -53,10 +43,10 @@ index 8904efa6a..ad4955ec2 100644
          media_run.has_side_effects = true;
          b.step("test-inkling2-media-metal", "Inkling 2 Mini image tower on this GPU: kernels, tower fixtures and the original checkpoint").dependOn(&media_run.step);
 diff --git a/zig/build/qwen4.zig b/zig/build/qwen4.zig
-index d01b4e0ac..6b9d93971 100644
+index b958e2f31..d12784efd 100644
 --- a/zig/build/qwen4.zig
 +++ b/zig/build/qwen4.zig
-@@ -119,7 +119,7 @@ pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
+@@ -174,7 +174,7 @@ pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
      const startup_root = b.createModule(.{ .root_source_file = b.path("zig/qwen4_dflash2_startup_host.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
      for (bodies.import_table.keys(), bodies.import_table.values()) |name, dependency| startup_root.addImport(name, dependency);
      const startup = b.step("test-qwen4-dflash2-metal-startup-host", "Metal draft platform declaration and option guards without a GPU");
@@ -623,11 +613,11 @@ index 000000000..75eaef85f
 +    }
 +}
 diff --git a/zig/qwen4_metal_device.zig b/zig/qwen4_metal_device.zig
-index 9868e6b87..b3680afd4 100644
+index 4adef9793..cb922ddac 100644
 --- a/zig/qwen4_metal_device.zig
 +++ b/zig/qwen4_metal_device.zig
-@@ -27,6 +27,7 @@ pub fn main(init: std.process.Init) !void {
-     var b: B = .{ .device = device, .queue = queue, .commands = &commands };
+@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
+     try F.exl3_ngram_gate.run(G, D, @import("lanes"), read, init.gpa, init.io, &b, Loader{});
      try @import("tests/qwen4/exl3_mix_device.zig").run(&b);
      try @import("tests/qwen4/weight_only_f16_device.zig").run(init.gpa, &b);
 +    try @import("tests/qwen4/safetensors_moe_device.zig").run(init.gpa, &b);
@@ -635,7 +625,7 @@ index 9868e6b87..b3680afd4 100644
      var drawer_closed = false;
      defer if (!drawer_closed) d.close() catch {};
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index e6ddb0e9a..e27711b01 100644
+index c3c35b5ed..b5cc4f5fa 100644
 --- a/zig/src/core/engine_api.zig
 +++ b/zig/src/core/engine_api.zig
 @@ -44,6 +44,7 @@ pub const grammar = lanes.grammar;
@@ -711,7 +701,7 @@ index c6061431d..f935c5ddd 100644
      const tmp = if (platform.c.getenv("TMPDIR")) |p| std.mem.span(p) else ".";
      const root = try std.fmt.allocPrint(t.allocator, "{s}/tf-reply-spill-{d}", .{ tmp, platform.c.getpid() });
 diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
-index 4a2766c84..1df0cebfb 100644
+index 7ee39e549..e598e7dd1 100644
 --- a/zig/src/core/lane_stream.zig
 +++ b/zig/src/core/lane_stream.zig
 @@ -113,7 +113,14 @@ pub fn open(h: *LaneHost, job: *Job) bool {
@@ -1376,10 +1366,10 @@ index ab0040ec2..4af642bbd 100644
 +    try std.testing.expectEqualSlices(usize, &.{ m0, m1, long.len - 1 }, &hook.drafter_lens);
 +}
 diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
-index 49b097669..cc783c700 100644
+index 5c8fac3f3..7c134edc4 100644
 --- a/zig/src/core/lanes/engine.zig
 +++ b/zig/src/core/lanes/engine.zig
-@@ -306,6 +306,7 @@ pub const Engine = struct {
+@@ -317,6 +317,7 @@ pub const Engine = struct {
                  e.accepted += kept;
                  s.drafted += rows - 1;
                  s.accepted += kept;
@@ -1387,7 +1377,7 @@ index 49b097669..cc783c700 100644
                  // the proposal's own rows: the grammar's drafts after them are neither the proposer's nor the head's
                  const own_end = if (p.grammar_from > 0) p.grammar_from else if (p.hint_from > 0) p.hint_from else rows;
                  var own_kept: usize = 0;
-@@ -366,6 +367,7 @@ pub const Engine = struct {
+@@ -377,6 +378,7 @@ pub const Engine = struct {
              try t.commit(.{ .stream = s, .drafted = p.kind == .head, .rows = @intCast(rows), .parents = if (chain) null else parents, .path = path, .bonus = sampled[path[path.len - 1]] });
          };
          if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < rows;
@@ -1395,7 +1385,7 @@ index 49b097669..cc783c700 100644
          const budget_cut = s.thinkCut(committed.items);
          const loop_cut = sm.loopCut(s, committed.items);
          const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
-@@ -378,7 +380,7 @@ pub const Engine = struct {
+@@ -389,7 +391,7 @@ pub const Engine = struct {
              cut = c;
              path = path[0 .. c + 1];
              committed.shrinkRetainingCapacity(c);
@@ -1404,7 +1394,7 @@ index 49b097669..cc783c700 100644
          }
          if (comptime @import("profile").round_attribution.enabled) if (e.backend.round_observer) |o| if (o.publish) |mark| mark(o.ptr, true);
          defer if (comptime @import("profile").round_attribution.enabled) if (e.backend.round_observer) |o| if (o.publish) |mark| mark(o.ptr, false);
-@@ -548,7 +550,10 @@ pub const Engine = struct {
+@@ -559,7 +561,10 @@ pub const Engine = struct {
      /// The thinking budget's or a forced fix's token at the next position instead of the draw.
      pub fn forcedNext(e: *Engine, s: *Stream) !?u32 {
          if (s.popForce()) |t| return t;
@@ -1416,7 +1406,7 @@ index 49b097669..cc783c700 100644
          return null;
      }
  
-@@ -570,3 +575,11 @@ pub const Engine = struct {
+@@ -594,3 +599,11 @@ pub const Engine = struct {
          e.backend.release(s);
      }
  };
@@ -1429,7 +1419,7 @@ index 49b097669..cc783c700 100644
 +    if (kind == .head and !from_suffix) s.observeDraftRound(true, proposed, kept);
 +}
 diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
-index 38a2b39ae..a2cf3afa6 100644
+index 06ce63466..1b69af601 100644
 --- a/zig/src/core/lanes/lanes.zig
 +++ b/zig/src/core/lanes/lanes.zig
 @@ -32,6 +32,7 @@ pub const mtp_policy = @import("mtp_policy.zig");
@@ -2916,7 +2906,7 @@ index 000000000..aa2eba78f
 +    try std.testing.expectEqual(@as(usize, 15), maxDraftFor("20"));
 +}
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index 7860ed7b0..f32c59b7c 100644
+index 4629d402c..2e617dac8 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -14,6 +14,7 @@ pub fn Gpu(comptime M: type) type {
@@ -2927,7 +2917,7 @@ index 7860ed7b0..f32c59b7c 100644
      const Bf16 = if (@hasDecl(M, "Pipeline")) @import("metal_bf16.zig").Kernels(M) else void;
      const Q8 = if (@hasDecl(M, "Pipeline")) @import("metal_q8.zig").Cache(M) else void;
      const fast_ops = @import("metal_gpu_fast.zig");
-@@ -40,6 +41,7 @@ pub fn Gpu(comptime M: type) type {
+@@ -43,6 +44,7 @@ pub fn Gpu(comptime M: type) type {
          tfp6: ?Tfp6 = null,
          exlr8: ?Exlr8 = null,
          exl3: ?Exl3 = null,
@@ -2935,7 +2925,7 @@ index 7860ed7b0..f32c59b7c 100644
          bf16_moe: ?Bf16Moe = null,
          backend: *B,
          c: *const cfg.Config,
-@@ -136,6 +138,17 @@ pub fn Gpu(comptime M: type) type {
+@@ -144,6 +146,17 @@ pub fn Gpu(comptime M: type) type {
              if (Exl3 == void) return error.Qwen4RoutedLayer;
              g.exl3 = try Exl3.load(a, reader, g, rows, p);
          }
@@ -2953,7 +2943,7 @@ index 7860ed7b0..f32c59b7c 100644
          pub fn usesBf16Moe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
              return Bf16Moe != void and bf16_moe.matches(reader, c);
          }
-@@ -171,6 +184,8 @@ pub fn Gpu(comptime M: type) type {
+@@ -183,6 +196,8 @@ pub fn Gpu(comptime M: type) type {
          pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
              if (Exl3 != void) if (g.exl3) |*v|
                  return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, y);
@@ -2962,7 +2952,7 @@ index 7860ed7b0..f32c59b7c 100644
              if (Bf16Moe != void) if (g.bf16_moe) |*v|
                  return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
              if (Exlr8 != void) if (g.exlr8) |*v|
-@@ -185,6 +200,7 @@ pub fn Gpu(comptime M: type) type {
+@@ -200,6 +215,7 @@ pub fn Gpu(comptime M: type) type {
              if (Routed != void) if (g.experts) |*e| e.deinit();
              if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
              if (Exl3 != void) if (g.exl3) |*e| e.deinit(g.backend);
@@ -3717,10 +3707,10 @@ index 000000000..a441e75ef
 +    }
 +}
 diff --git a/zig/src/families/qwen4/metal_source_inventory.zig b/zig/src/families/qwen4/metal_source_inventory.zig
-index 0e4f927b9..5195bec09 100644
+index 12d30a71c..e1eb6fd94 100644
 --- a/zig/src/families/qwen4/metal_source_inventory.zig
 +++ b/zig/src/families/qwen4/metal_source_inventory.zig
-@@ -80,6 +80,7 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
+@@ -83,6 +83,7 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
          }
      }
      try add(a, &list, "moe", @import("moe_metal.zig").source);
@@ -3729,10 +3719,10 @@ index 0e4f927b9..5195bec09 100644
      try add(a, &list, "bf16-nax", @import("metal_bf16.zig").nax_source);
      try add(a, &list, "q8-proj", @import("metal_q8.zig").source);
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index 2ee782110..3dd053c70 100644
+index 2bad69ced..f19523d3c 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
-@@ -30,6 +30,7 @@ pub const metal_exl3_nax = @import("metal_exl3_nax.zig");
+@@ -31,6 +31,7 @@ pub const metal_exl3_nax = @import("metal_exl3_nax.zig");
  pub const metal_bf16 = @import("metal_bf16.zig");
  pub const metal_q8 = @import("metal_q8.zig");
  pub const metal_bf16_moe = @import("metal_bf16_moe.zig");
@@ -3740,9 +3730,9 @@ index 2ee782110..3dd053c70 100644
  pub const moe_metal = @import("moe_metal.zig");
  pub const metal_experts = @import("metal_experts.zig");
  pub const metal_gpu = @import("metal_gpu.zig");
-@@ -174,6 +175,7 @@ test {
-     _ = @import("loop4hc_runtime_test.zig");
+@@ -192,6 +193,7 @@ test {
      _ = @import("exl3_checkpoint_test.zig");
+     _ = @import("metal_hc_slice_test.zig");
      _ = @import("safetensors_moe_test.zig");
 +    _ = @import("metal_safetensors_experts_test.zig");
      _ = @import("metal_q8_test.zig");
@@ -3781,7 +3771,7 @@ index 000000000..065fde34e
 +    _ = @import("native/inkling2_admit_test.zig");
 +}
 diff --git a/zig/src/native/inkling2.zig b/zig/src/native/inkling2.zig
-index d0bab7900..1d7f7db4c 100644
+index ba430d46a..7405c308e 100644
 --- a/zig/src/native/inkling2.zig
 +++ b/zig/src/native/inkling2.zig
 @@ -15,6 +15,7 @@ const dflash2 = @import("../families/inkling2/metal/dflash2.zig");
@@ -4053,17 +4043,17 @@ index 000000000..cc24f29ac
 +    try std.testing.expectEqualSlices(u8, src, dst);
 +}
 diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
-index 3ebefea09..b47030d24 100644
+index 150024472..af18fe7a2 100644
 --- a/zig/src/native/metal.zig
 +++ b/zig/src/native/metal.zig
-@@ -115,6 +115,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+@@ -125,6 +125,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
          std.mem.eql(u8, o.model_type, "qwen4_moe") or std.mem.eql(u8, o.model_type, "qwen4_moe_text") or
          qwen4.exl3_checkpoint.matches(gpa, io, o.dir, o.model_type) or
          qwen4.metal_tfq6.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type) or qwen4.exlr8_release.matches(io, o.dir, o.model_type) or
 +        qwen4.safetensors_moe.matches(gpa, io, o.dir, o.model_type) or
          (std.mem.eql(u8, o.model_type, "qwen4_exp") and @import("qwen4_metal.zig").ownsQwen4Moe(a, io, o.dir)))
          return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
-     if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("qwen3_metal.zig").open(a, gpa, io, o, problem);
+     if (o.hcCascadeRefusal()) |why| {
 diff --git a/zig/src/native/metal_plan.zig b/zig/src/native/metal_plan.zig
 index 709ee5c6a..9feb3b7c8 100644
 --- a/zig/src/native/metal_plan.zig
@@ -4079,7 +4069,7 @@ index 709ee5c6a..9feb3b7c8 100644
          try out.print("plan: {s}: Metal has no complete pre-load memory plan for this family; refusing to guess\n", .{tag});
          return 1;
 diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
-index 43cf0ed34..75be5b943 100644
+index 6b985878c..142e84075 100644
 --- a/zig/src/native/qwen4_metal.zig
 +++ b/zig/src/native/qwen4_metal.zig
 @@ -44,9 +44,11 @@ const P = struct {
@@ -4096,7 +4086,7 @@ index 43cf0ed34..75be5b943 100644
          return c.context;
      }
      pub fn room(p: *Self, _: std.mem.Allocator, _: std.Io) !u64 {
-@@ -95,8 +97,9 @@ const P = struct {
+@@ -96,8 +98,9 @@ const P = struct {
      }
  };
  pub const Native = F.native_host.Host(P, Api, L);
@@ -4107,7 +4097,7 @@ index 43cf0ed34..75be5b943 100644
      const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
      defer a.free(path);
      const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch return false;
-@@ -149,3 +152,23 @@ test "Qwen4 Metal vision startup declares Vision hooks and admits --vision on Me
+@@ -150,3 +153,23 @@ test "Qwen4 Metal vision startup declares Vision hooks and admits --vision on Me
      try std.testing.expect(F.native_host.refusalFor(with_vis, .metal) == null);
      try std.testing.expect(F.native_host.refusalFor(with_vis, .cuda) != null);
  }
@@ -4493,7 +4483,7 @@ index 000000000..c7e46ccfb
 +    }
 +}
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 903832898..071ae6e1d 100644
+index 7f383626f..fc824d257 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
 @@ -23,6 +23,7 @@ const StopHook = @import("stop_hook.zig").StopHook;
@@ -4504,7 +4494,7 @@ index 903832898..071ae6e1d 100644
  const Value = json.Value;
  const Cx = errors.Cx;
  const Allocator = std.mem.Allocator;
-@@ -294,7 +295,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+@@ -344,7 +345,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
      const instruct = input.prompt == null and !thinking and !input.own; // a client's chat with thinking off may take --instruct-sampling's set
      const reasoning = (thinking or (srv.markers.optional and input.prompt == null)) and srv.info.capability(.reasoning) and (srv.text.vtable.format != .kimi or input.prompt == null); // the prompt renders `thinking`; the reply reads `reasoning`
      const asked = if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null;
@@ -4515,7 +4505,7 @@ index 903832898..071ae6e1d 100644
      cx.named_effort = if (input.prompt == null) fields_mod.namedEffort(asked, srv.effort_levels) else null; // a raw prompt has no template
      cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
      cx.template_fields = f;
-@@ -376,19 +379,46 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+@@ -426,19 +429,46 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
      errdefer srv.release(false, request);
      if (reasoning) {
          const budget_field = f.get("thinking_budget");
@@ -5031,10 +5021,10 @@ index f7f0a7813..ffdef6411 100644
      .{ "conversation", "conversations are not supported: send previous_response_id or the items" },
      .{ "prompt", "prompt templates are not supported: send input and instructions" },
 diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index d6b0c63e7..489351779 100644
+index 2f8f2adbe..a3d69e7d5 100644
 --- a/zig/src/server/root.zig
 +++ b/zig/src/server/root.zig
-@@ -519,4 +519,5 @@ test {
+@@ -520,4 +520,5 @@ test {
      _ = @import("responses_strict_compat_test.zig");
      _ = @import("responses_strict_test.zig");
      _ = @import("clamp_max_tokens_test.zig");

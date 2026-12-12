@@ -3,9 +3,9 @@
 # DUNNO Engine (Deep Unified Neural Network Optimizer) — Apple Silicon Metal 4 Builder
 #
 # Reproducibly builds the native macOS arm64 `dunno` Metal binary from scratch:
-#   1. Clones pinned upstream ashhart/TensorFold @ ee3be612b94dc719e30a7c5faacfc18cd97d3955
+#   1. Clones pinned upstream ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 #   2. Verifies SHA-256 checksums of patches/metal/SHA256SUMS.txt
-#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0003, incl. 0003-dunno-v101-metal-speed-kv-safety.patch) cleanly in order
+#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0004, incl. 0003 speed/KV-safety & 0004 Qwen4 chip-aware projection) cleanly in order
 #   4. Builds `zig build native -Doptimize=ReleaseFast -Dversion=<VERSION>`
 #   5. Verifies `dunno --version` and installs `dunno` + compat symlink `tensorfold-native`
 #      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`)
@@ -26,11 +26,11 @@ PATCH_DIR="${REPO_ROOT}/patches/metal"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
   RELEASE_VERSION="$(tr -d ' \t\r\n' < "${REPO_ROOT}/VERSION")"
 else
-  RELEASE_VERSION="1.0.1"
+  RELEASE_VERSION="1.0.2"
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/ashhart/TensorFold.git}"
-UPSTREAM_REF="${UPSTREAM_REF:-ee3be612b94dc719e30a7c5faacfc18cd97d3955}"
+UPSTREAM_REF="${UPSTREAM_REF:-40c4595f9ee24e8da9daaad814eddf4c75c4ae85}"
 REQUIRED_ZIG_PREFIX="0.17."
 INSTALL_DIR="${INSTALL_DIR:-${REPO_ROOT}/mac-metal/bin}"
 WORK_DIR="${WORK_DIR:-}"
@@ -146,7 +146,7 @@ if [[ "$ACTUAL_REF" != "$UPSTREAM_REF" ]]; then
   exit 1
 fi
 
-# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0003 for v1.0.1+)
+# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2+)
 METAL_PATCH_ORDER="${PATCH_DIR}/PATCH_ORDER.txt"
 if [[ ! -f "$METAL_PATCH_ORDER" ]]; then
   echo "[build_metal] ERROR: Missing ${METAL_PATCH_ORDER}" >&2
@@ -163,6 +163,12 @@ fi
 if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
   if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "0003-dunno-v101-metal-speed-kv-safety.patch"; then
     echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires 0003-dunno-v101-metal-speed-kv-safety.patch in ${METAL_PATCH_ORDER} (add 0003-dunno-v101-metal-speed-kv-safety.patch into patches/metal/, update patches/metal/PATCH_ORDER.txt & regenerate patches/metal/SHA256SUMS.txt)." >&2
+    exit 1
+  fi
+fi
+if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
+  if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "0004-dunno-v102-qwen4-metal-chip-projection.patch"; then
+    echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires 0004-dunno-v102-qwen4-metal-chip-projection.patch in ${METAL_PATCH_ORDER}." >&2
     exit 1
   fi
 fi
@@ -192,7 +198,7 @@ if [[ ! -x "$BUILT_BIN" ]]; then
   exit 1
 fi
 
-# 7. Verify version string, branding & v1.0.1 (0003) symbols before installing
+# 7. Verify version string, branding & v1.0.1/v1.0.2 (0003/0004) symbols before installing
 VER_OUT="$("$BUILT_BIN" --version 2>&1 || true)"
 echo "[build_metal] Built binary version: ${VER_OUT}"
 if ! printf '%s\n' "$VER_OUT" | grep -qF "dunno ${RELEASE_VERSION} "; then
@@ -205,6 +211,16 @@ if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
     echo "[build_metal] Symbol ${sym}: ${cnt}"
     if [[ "$cnt" -le 0 ]]; then
       echo "[build_metal] ERROR: Expected v1.0.1 (0003) symbol '${sym}' missing from ${BUILT_BIN}" >&2
+      exit 1
+    fi
+  done
+fi
+if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
+  for sym in TF_QWEN4_METAL_PROJECTION; do
+    cnt="$(strings "$BUILT_BIN" | grep -cF "$sym" || true)"
+    echo "[build_metal] Symbol ${sym}: ${cnt}"
+    if [[ "$cnt" -le 0 ]]; then
+      echo "[build_metal] ERROR: Expected v1.0.2 (0004) symbol '${sym}' missing from ${BUILT_BIN}" >&2
       exit 1
     fi
   done

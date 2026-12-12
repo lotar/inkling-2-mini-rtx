@@ -1,6 +1,7 @@
-# DUNNO Engine v1.0.1 — Apple Silicon Metal 4 Patch Stack
-# Base upstream commit: ashhart/TensorFold @ ee3be612b94dc719e30a7c5faacfc18cd97d3955
+# DUNNO Engine v1.0.2 — Apple Silicon Metal 4 Patch Stack
+# Base upstream commit: ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 # Applied strictly in order by scripts/build_metal.sh (verified via SHA256SUMS.txt).
-01  0001-dunno-metal-unified-v6p1-qwen4.patch  Inkling-2-Mini clean engine hygiene + Qwen4-35B NVFP4/Block-FP8 Metal 4
-02  0002-dunno-metal-rebrand.patch             DUNNO Engine 1.0.0 rebrand, dunno CLI/telemetry, and DUNNO_* env bridge
-03  0003-dunno-v101-metal-speed-kv-safety.patch  DUNNO Engine v1.0.1 Metal 4 speed (MTP resume, GPU draw+Gumbel, c>=2 batch), Zero-RoPE KV splice & loop/PGMD/anchor safety
+01  0001-dunno-metal-unified-v6p1-qwen4.patch         Inkling-2-Mini clean engine hygiene + Qwen4-35B NVFP4/Block-FP8 Metal 4 (rebased onto 40c4595f9)
+02  0002-dunno-metal-rebrand.patch                    DUNNO Engine 1.0.2 rebrand, dunno CLI/telemetry, and DUNNO_* env bridge (incl. DUNNO_PREFILL_BETWEEN)
+03  0003-dunno-v101-metal-speed-kv-safety.patch       DUNNO Engine v1.0.1 Metal 4 speed (MTP resume, GPU draw+Gumbel, c>=2 batch), Zero-RoPE KV splice & loop/PGMD/anchor safety
+04  0004-dunno-v102-qwen4-metal-chip-projection.patch Qwen4 Metal 32-lane SIMD q4_route dispatch (#6663) + chip-aware projection default (Ultra=wide, Max/Pro/Base=scalar, DUNNO_QWEN4_METAL_PROJECTION={scalar,wide,auto})

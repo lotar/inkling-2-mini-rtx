@@ -1,4 +1,4 @@
-# Optional override: run Direct DUNNO 1.0.1 engine ONLY, without starting dunno-proxy.
+# Optional override: run Direct DUNNO 1.0.2 engine ONLY, without starting dunno-proxy.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d dunno-engine

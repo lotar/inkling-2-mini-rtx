@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native Apple Silicon Metal Serving Launcher for DUNNO 1.0.1 (`dunno` + `dunno_proxy.py --profile mac-metal`)
+# Native Apple Silicon Metal Serving Launcher for DUNNO 1.0.2 (`dunno` + `dunno_proxy.py --profile mac-metal`)
 # Default: DUNNO Minimal (max, 210K) — `PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, uniform T=1.0, `0 B` SSD writes.
 #
 # Docker Desktop on macOS cannot access Apple Silicon Metal GPUs — this wrapper manages native macOS

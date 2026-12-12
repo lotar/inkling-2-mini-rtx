@@ -1,0 +1,227 @@
+diff --git a/docs/environment.md b/docs/environment.md
+index 8af220480..8e6d47e07 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -80,7 +80,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_QWEN4_EXPERT_BLOCKS` | Qwen4 TFP6 packs on Metal: exactly `0` or `1`; default `0`, also when blank. `0` keeps the batched expert kernels, the one-thread router and the same load budget as before. `1` runs passes of up to 32 rows before M5 with one threadgroup per column block for the routed and shared experts, and on every chip the router picks from one threadgroup. Not exact when on: before M5 the block kernels quantize each 128-column block of a row's activations to int8 (scale max/127, round to nearest) before the dot products, where the default batched kernels there multiply the int8 weights by fp32 activations. That is a different precision, so `1` can change output bits and tokens; it is not qualified to equal `0`, and `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` only counts the words that differ, it never refuses. Unset, blank or `0` keeps the default kernels and their tokens. Before M5, `1` also reserves the block work buffers in the load budget |
+ | `TF_QWEN4_TFP6_TIGHT_TILES` | Qwen4 TFP6 Metal: exactly `0` or `1`, default `0`. `1` caps routed expert grids at rows times top-k for 1–16 rows, removing only guaranteed-empty padded tiles. Kernels, valid group IDs, arithmetic and buffers stay unchanged. Inactive when `TF_QWEN4_EXPERT_BLOCKS=1`; wider batches retain the original grid. Device byte comparisons remain required before qualification |
+ | `TF_QWEN4_EXPERT_BLOCKS_CHECK` | Qwen4 TFP6 packs on Metal: exactly `0` or `1`; default `0`. With `TF_QWEN4_EXPERT_BLOCKS=1`, `1` runs both expert paths on every pass and logs `QWEN4_EXPERT_BLOCKS_CHECK` lines with the 16-bit words that differ; a non-zero count means the two paths' bits differ on that pass, and the block path's result is still the one served. Diagnostic: every expert pass runs twice, and its 24 MiB comparison snapshot is reserved in the load budget |
+-| `TF_QWEN4_METAL_PROJECTION` | `scalar` or unset. Native Metal Qwen4 defaults to wide loads for aligned dense weight-only projections of 1–4 rows, and main's tiled body otherwise. Short tails of larger projections keep the tiled body. `scalar` forces main's body at every row count. Both retain the same row arithmetic. Blank keeps the default; other values are refused at Metal startup. |
++| `TF_QWEN4_METAL_PROJECTION` | `scalar`, `wide`, `auto`, or unset. Native Metal Qwen4 defaults (`auto`, unset, or blank) to wide loads for aligned dense weight-only projections of 1–4 rows on Apple Silicon Ultra GPUs, and main's tiled body on non-Ultra GPUs (Base, Pro, Max) and larger row counts. Short tails of larger projections keep the tiled body. `wide` forces wide loads for aligned 1–4 row projections on any Metal GPU; `scalar` forces main's body at every row count. Both retain identical row arithmetic; other values are refused at Metal startup. |
+ | `TF_QWEN4_PROFILE` | Whole u64 decode-token count; default `0` (off). Native Metal Qwen4 logs each layer part's GPU and host-encode time per decode token every N tokens; `1` means every 64. Diagnostic: it waits at each part, so tokens run slower, but the same kernels run in the same order |
+ | `TF_QWEN4_PROFILE` | Whole u64 decode-token count; default `0` (off). Native Metal and CUDA Qwen4 log each layer part's GPU and host-encode time per decode token every N tokens; `1` means every 64. Diagnostic: it waits at each part (CUDA times each part with stream events), so tokens run slower, but the same kernels run in the same order |
+ | `TF_PLE_READAHEAD` | Exactly `0` or `1`; default `1`. Native Qwen4 (Metal and CUDA) advises the OS of the pages of every PLE row a prefill window will read (`madvise(MADV_WILLNEED)`) before reading them, so page-ins of a table larger than the page cache overlap; the rows and tokens are the same either way. `0` reads the rows unadvised, for comparison. |
+diff --git a/zig/src/core/weight_only_wide_metal_impl.zig b/zig/src/core/weight_only_wide_metal_impl.zig
+index 2de717b40..6401d821d 100644
+--- a/zig/src/core/weight_only_wide_metal_impl.zig
++++ b/zig/src/core/weight_only_wide_metal_impl.zig
+@@ -1,12 +1,26 @@
+ //! Qwen4's Metal projection: aligned wide loads for small decode batches, main's tiled body for larger batches.
+ const std = @import("std");
++const exl3_fast_dispatch = @import("exl3_fast_dispatch.zig");
+ /// Qwen4-35B-A3B TFQ Ultra's distinct dense projections, outputs by inputs, from the family's loader geometry.
+ pub const ultra = [_][2]usize{
+     .{ 248320, 2048 }, .{ 8192, 2048 }, .{ 4096, 2048 }, .{ 2048, 4096 }, .{ 2048, 2048 }, .{ 640, 2048 }, .{ 512, 2048 },
+     .{ 256, 2048 },    .{ 32, 2048 },   .{ 1, 2048 },    .{ 2048, 512 },  .{ 256, 8192 },  .{ 8192, 256 }, .{ 4, 8192 },
+ };
+ pub const Body = enum { wide, scalar };
++pub const Mode = enum(u32) { scalar = 0, wide = 1, auto = 2 };
+ pub const max_decode_rows = 4;
++/// Default projection body for `device_name`: wide loads on Apple Silicon Ultra GPUs, scalar elsewhere.
++pub fn defaultForDevice(device_name: []const u8) Body {
++    return if (exl3_fast_dispatch.isUltraDevice(device_name)) .wide else .scalar;
++}
++/// Resolve `TF_QWEN4_METAL_PROJECTION` word index (`0=scalar, 1=wide, 2=auto`, or null) against `device_name`.
++pub fn resolveBody(override: ?u32, device_name: []const u8) Body {
++    return switch (override orelse @backingInt(Mode.auto)) {
++        @backingInt(Mode.scalar) => .scalar,
++        @backingInt(Mode.wide) => .wide,
++        else => defaultForDevice(device_name),
++    };
++}
+ /// Use the whole projection's row count so a short tail of a large prompt keeps main's tiled dispatch.
+ pub fn forRows(body: Body, rows: usize) Body {
+     return if (rows > 0 and rows <= max_decode_rows) body else .scalar;
+diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
+index 2e617dac8..fdc12092d 100644
+--- a/zig/src/families/qwen4/metal_gpu.zig
++++ b/zig/src/families/qwen4/metal_gpu.zig
+@@ -52,8 +52,8 @@ pub fn Gpu(comptime M: type) type {
+         share: SharePtr = null,
+         ane_pipes: AnePipes = null,
+         projection: ?Projection.Kernels = null,
+-        /// TF_QWEN4_METAL_PROJECTION=scalar forces main's body; wide loads require small aligned batches.
+-        projection_body: core.weight_only_wide.Body = .wide,
++        /// TF_QWEN4_METAL_PROJECTION={scalar,wide,auto} overrides the chip default; wide loads need small aligned rows.
++        projection_body: core.weight_only_wide.Body = .scalar,
+         bf16: ?Bf16 = null,
+         q8: ?Q8 = null,
+         pre_normed: ?M.Buffer = null,
+@@ -85,6 +85,8 @@ pub fn Gpu(comptime M: type) type {
+             _ = b.commands orelse return error.Qwen4CommandSessionMissing;
+             const g = try @import("native_admission.zig").check(c, .metal, p);
+             var out: Self = .{ .backend = b, .c = c, .rounding = rounding };
++            if (comptime @hasDecl(M, "Device") and @hasDecl(M.Device, "name"))
++                out.projection_body = core.weight_only_wide.defaultForDevice(std.mem.span(b.device.name()));
+             errdefer out.drop();
+             const metal4 = isMetal4(b);
+             const body = @embedFile("../../../kernels/metal/core/weight_only.h");
+diff --git a/zig/src/families/qwen4/metal_safetensors_experts.zig b/zig/src/families/qwen4/metal_safetensors_experts.zig
+index 5a7b62c36..e417de79b 100644
+--- a/zig/src/families/qwen4/metal_safetensors_experts.zig
++++ b/zig/src/families/qwen4/metal_safetensors_experts.zig
+@@ -196,7 +196,7 @@ pub fn Experts(comptime M: type) type {
+             errdefer route.deinit();
+             const mix = try M.Pipeline.init(device, route_lib, "q4_mix", false);
+             errdefer mix.deinit();
+-            if (route.maxThreads() < 1 or mix.maxThreads() < 128) return error.Qwen4RouteThreadLimit;
++            if (route.maxThreads() < metal_experts.dispatch.routeThreads().width or mix.maxThreads() < metal_experts.dispatch.mixThreads().width) return error.Qwen4RouteThreadLimit;
+ 
+             const sf_lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
+             defer sf_lib.deinit();
+@@ -390,7 +390,9 @@ pub fn Experts(comptime M: type) type {
+             enc.setPipeline(s.route);
+             inline for (.{ logits, picks, weights }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
+             enc.setBytes(std.mem.asBytes(&route), 3);
+-            enc.dispatchThreads(.{ .width = rows }, .{ .width = 1 });
++            const route_grid = metal_experts.dispatch.routeGrid(rows);
++            const route_threads = metal_experts.dispatch.routeThreads();
++            enc.dispatchThreads(.{ .width = route_grid.width, .height = route_grid.height, .depth = route_grid.depth }, .{ .width = route_threads.width, .height = route_threads.height, .depth = route_threads.depth });
+             enc.barrier();
+ 
+             const args: MoeArgs = .{
+diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
+index 142e84075..75c13a7a2 100644
+--- a/zig/src/native/qwen4_metal.zig
++++ b/zig/src/native/qwen4_metal.zig
+@@ -67,7 +67,8 @@ const P = struct {
+             if (profileEvery()) |every| g.profile = .{ .every = every };
+             g.ple_readahead = pleReadahead();
+             if (want_q8) g.enableQ8(a);
+-            if (try @import("sys").environment.read(?u32, "TF_QWEN4_METAL_PROJECTION", null) != null) g.projection_body = .scalar;
++            const proj = try @import("sys").environment.read(?u32, "TF_QWEN4_METAL_PROJECTION", null);
++            g.projection_body = @import("tensorfold").weight_only_wide.resolveBody(proj, std.mem.span(b.device.name()));
+             return g;
+         }
+     };
+diff --git a/zig/src/platform/environment_safe_rules.zig b/zig/src/platform/environment_safe_rules.zig
+index 7abb6d294..29edabe4d 100644
+--- a/zig/src/platform/environment_safe_rules.zig
++++ b/zig/src/platform/environment_safe_rules.zig
+@@ -110,6 +110,6 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_KEPT_SLOT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_Q27_PAIR_TRACE", .scope = .metal, .kind = .toggle, .forms = "0, 1, true, false, on or off (any case); set prints the pair trace counters" },
+     .{ .name = "TF_Q27_PAIR_TRACE_EVERY", .scope = .metal, .kind = .u64, .trim = " \t", .first_digit = true, .min = 1, .max = 4294967295, .forms = "a whole number of rounds from 1 to 4294967295 between trace flushes" },
+-    .{ .name = "TF_QWEN4_METAL_PROJECTION", .scope = .metal, .kind = .word, .words = &.{"scalar"}, .forms = "scalar (default: aligned wide loads at 1-4 rows; main's tiled body otherwise)" },
++    .{ .name = "TF_QWEN4_METAL_PROJECTION", .scope = .metal, .kind = .word, .words = &.{ "scalar", "wide", "auto" }, .forms = "scalar, wide or auto (default auto: aligned wide loads at 1-4 rows on Ultra Metal GPUs, main's tiled body elsewhere)" },
+     .{ .name = "TF_LING_AVX2", .scope = .cpu, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1: approximate Ling CPU F32 GGUF dots on x86_64 Linux with AVX2/FMA and OS YMM state; selected at setup)" },
+ };
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 598cb2473..5238b187d 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -39,6 +39,8 @@ test "environment: every strict reader refuses bad text before opening a model,
+ const valid_cases = @import("environment_valid_cases.zig").valid;
+ const valid = valid_cases ++ [_]@TypeOf(valid_cases[0]){
+     .{ .name = "TF_QWEN4_METAL_PROJECTION", .raw = "scalar", .n = 0 },
++    .{ .name = "TF_QWEN4_METAL_PROJECTION", .raw = "wide", .n = 1 },
++    .{ .name = "TF_QWEN4_METAL_PROJECTION", .raw = "auto", .n = 2 },
+ };
+ 
+ /// An environment whose carveout flag and source are set by the test, for the settings a source owns.
+@@ -137,7 +139,7 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
+         .{ "TF_Q27_GEMM", "wide" },                               .{ "TF_Q27_GEMM", "NARROW" },
+         .{ "TF_QWEN4_CUDA_EXL3", "2" },                           .{ "TF_QWEN4_CUDA_EXL3", "true" },
+         .{ "TF_Q27_TAIL", "on" },                                 .{ "TF_Q27_TAIL", "OFF" },
+-        .{ "TF_QWEN4_METAL_PROJECTION", "wide" },                 .{ "TF_QWEN4_METAL_PROJECTION", "SCALAR" },
++        .{ "TF_QWEN4_METAL_PROJECTION", "WIDE" },                 .{ "TF_QWEN4_METAL_PROJECTION", "SCALAR" },
+         .{ "TF_Q27_POCKET_OFF", "no\ncontrol" },                  .{ "TF_QWEN_KEEP_LATE", "2" },
+         .{ "TF_TIMING", "2" },                                    .{ "TF_NO_TREES", "true" },
+         .{ "TF_GEMMA4_ARGMAX_GRAPH", "2" },                       .{ "TF_GEMMA4_ARGMAX_GRAPH", "on" },
+diff --git a/zig/src/server/dunno_env.zig b/zig/src/server/dunno_env.zig
+index 5c8e13342..e040a4444 100644
+--- a/zig/src/server/dunno_env.zig
++++ b/zig/src/server/dunno_env.zig
+@@ -134,6 +134,7 @@ test "dunnoEnvBridge: DUNNO_* maps to TENSORFOLD_* and TF_* with precedence whil
+         "TF_INKLING2_PGMD",
+         "TF_INK_DF2_GUMBEL_COUPLE",
+         "TF_INK_DF2_GUMBEL_ALPHA",
++        "TF_QWEN4_METAL_PROJECTION",
+         "TF_DUNNO_BRIDGE_LEGACY_ONLY",
+     };
+     for (touched) |n| _ = sys.env.unsetenv(n);
+@@ -162,6 +163,7 @@ test "dunnoEnvBridge: DUNNO_* maps to TENSORFOLD_* and TF_* with precedence whil
+     try env_map.put("DUNNO_INKLING2_PGMD", "1");
+     try env_map.put("DUNNO_INK_DF2_GUMBEL_COUPLE", "1");
+     try env_map.put("DUNNO_INK_DF2_GUMBEL_ALPHA", "0.85");
++    try env_map.put("DUNNO_QWEN4_METAL_PROJECTION", "scalar");
+ 
+     try dunnoEnvBridge(a, &env_map);
+ 
+@@ -190,6 +192,8 @@ test "dunnoEnvBridge: DUNNO_* maps to TENSORFOLD_* and TF_* with precedence whil
+     try std.testing.expectEqualStrings("1", sys.getenv("TF_INK_DF2_GUMBEL_COUPLE").?);
+     try std.testing.expectEqualStrings("0.85", env_map.get("TF_INK_DF2_GUMBEL_ALPHA").?);
+     try std.testing.expectEqualStrings("0.85", sys.getenv("TF_INK_DF2_GUMBEL_ALPHA").?);
++    try std.testing.expectEqualStrings("scalar", env_map.get("TF_QWEN4_METAL_PROJECTION").?);
++    try std.testing.expectEqualStrings("scalar", sys.getenv("TF_QWEN4_METAL_PROJECTION").?);
+ 
+     // Legacy vars with no DUNNO_* counterpart remain untouched.
+     try std.testing.expectEqualStrings("keep-me", env_map.get("TF_DUNNO_BRIDGE_LEGACY_ONLY").?);
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 712b39069..2b94f69a0 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -201,11 +201,11 @@ zig/src/families/inkling2/metal/forward_projection.zig	1abdaa193966e8254e5675185
+ zig/src/families/inkling2/metal/loop.zig	3f4093a970d7b0dbf29391c6fc5ae3cc964828596f6b9319dd8d26a96c1108e8	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/families/inkling2/metal/model.zig	75bafc62498aaf964ffbb61a74796637bb7430e8660c547cc68bb5ceb72a9b1c	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #5656 fix: default off: TF_INKLING2_FEWER_LAUNCHES=1 opts in until device byte equality with main; #5208: opt-in mlx_affine4 quantized-pack path, official NVFP4 path unchanged
+ zig/src/families/inkling2/metal/synthetic_model.zig	50ceb2da8919efe78c2d1f1147fee3a371ba8a86954e8566e9fc684c289e918c	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #5678: forced-path witness parity
+-zig/src/platform/environment_test.zig	2731b3f2f363cd8ef0dcd3afceaf725f4cb2184e8367f70fb98e00012e98f091	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #4749: TF_INKLING2_UNIT_SUMS strict env flag coverage; #7434: strict CUDA/HIP tree settings before model work; #6547: strict scalar projection override coverage
++zig/src/platform/environment_test.zig	58f424ad5ac31882c49d1ad5e8521c442ec54a8544818ffd3a03aff0018fe571	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #4749: TF_INKLING2_UNIT_SUMS strict env flag coverage; #7434: strict CUDA/HIP tree settings before model work; #6547: strict scalar projection override coverage; chip-aware TF_QWEN4_METAL_PROJECTION={scalar,wide,auto} strict env coverage
+ zig/src/platform/environment_valid_cases.zig	167411811f81d2ed3fbc9e04fe656ae5d7460e57ffc1fd92960a15af2e0d33e5	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #6773: TF_XPU_FAST_PREFILL 256-GRF prefill GEMMs; TF_DSV41_CSA2_SGMM valid flag cases appended via environment_dsv41_csa2_valid.zig (default off, serving unchanged); #7333: TF_EXL3_FAST/TF_EXL3_FAST_MOE128 valid cases via environment_exl3_fast_valid.zig; TENSORFOLD_PREFILL_BETWEEN valid cases appended via environment_prefill_between_valid.zig (default off)
+ zig/src/families/inkling2/metal/dense_plan.zig	b83db90aa467bdf69d63f0fb7c7eaf148aa0a226dee8314a1126e89359209431	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+-zig/src/core/weight_only_wide_metal_impl.zig	b9787b92475d6e7adbdd50dca161e8b9b5e0917aa40be91f634fbbc0c03f9ce2	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
+-zig/src/families/qwen4/metal_gpu.zig	9f1c49ad3f90c2bfb4dac1f8c251e5b716998826cb92cb385699fdde7bafed76	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
++zig/src/core/weight_only_wide_metal_impl.zig	6b3c357c379a7f5221259eb713b322914de3aade839e8ea19db3f660f5dd4851	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic; chip-aware Ultra/non-Ultra projection body default and TF_QWEN4_METAL_PROJECTION resolution (arithmetic unchanged)
++zig/src/families/qwen4/metal_gpu.zig	531a02d6608a5dbf67a1b6094e6d86a1c83a51480cab175b2602cc058f2ed522	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic; chip-aware Ultra/non-Ultra default projection_body in load (arithmetic unchanged)
+ zig/kernels/metal/core/weight_only.h	9efe60daf3148b25550d182c7c6f834499710ace16e445c959a27964c60a190e	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
+ zig/kernels/metal/core/weight_only.metal	c3420b21a2f45a7533707eaf92736ee2d37769b5a4ca5bdf841439b362c0b212	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
+ zig/kernels/metal/core/weight_only_wide.h	b1a30cd3fc7c76bae7bf6b46b5b8ab5cbcd53fb5b9779eda626b702fc1ae29c4	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
+diff --git a/zig/tests/qwen4/projection_wide_launch_test.zig b/zig/tests/qwen4/projection_wide_launch_test.zig
+index d24926872..38de795bc 100644
+--- a/zig/tests/qwen4/projection_wide_launch_test.zig
++++ b/zig/tests/qwen4/projection_wide_launch_test.zig
+@@ -108,3 +108,34 @@ test "weight-only wide launch: short tails of larger projections retain main and
+         try T.expectEqual(before, metal.calls);
+     }
+ }
++
++test "weight-only wide launch: chip default selects wide on Ultra, scalar elsewhere, and honors TF_QWEN4_METAL_PROJECTION" {
++    const env = @import("sys").environment;
++    const ultra_devices = [_][]const u8{ "Apple M5 Ultra", "Apple M4 Ultra", "Apple M3 Ultra", "Apple M2 Ultra", "Apple M1 Ultra" };
++    const non_ultra_devices = [_][]const u8{ "Apple M5 Max", "Apple M4 Max", "Apple M3 Pro", "Apple M5", "Unknown GPU", "" };
++    for (ultra_devices) |dev| {
++        try T.expectEqual(core.weight_only_wide.Body.wide, core.weight_only_wide.defaultForDevice(dev));
++        for ([_]?[]const u8{ null, "", " ", "auto" }) |raw| {
++            const parsed = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", raw, null);
++            try T.expectEqual(core.weight_only_wide.Body.wide, core.weight_only_wide.resolveBody(parsed, dev));
++        }
++        const forced_scalar = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", "scalar", null);
++        try T.expectEqual(core.weight_only_wide.Body.scalar, core.weight_only_wide.resolveBody(forced_scalar, dev));
++        const forced_wide = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", "wide", null);
++        try T.expectEqual(core.weight_only_wide.Body.wide, core.weight_only_wide.resolveBody(forced_wide, dev));
++    }
++    for (non_ultra_devices) |dev| {
++        try T.expectEqual(core.weight_only_wide.Body.scalar, core.weight_only_wide.defaultForDevice(dev));
++        for ([_]?[]const u8{ null, "", " ", "auto" }) |raw| {
++            const parsed = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", raw, null);
++            try T.expectEqual(core.weight_only_wide.Body.scalar, core.weight_only_wide.resolveBody(parsed, dev));
++        }
++        const forced_wide = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", "wide", null);
++        try T.expectEqual(core.weight_only_wide.Body.wide, core.weight_only_wide.resolveBody(forced_wide, dev));
++        const forced_scalar = try env.value(?u32, "TF_QWEN4_METAL_PROJECTION", "scalar", null);
++        try T.expectEqual(core.weight_only_wide.Body.scalar, core.weight_only_wide.resolveBody(forced_scalar, dev));
++    }
++    for ([_][]const u8{ "WIDE", "SCALAR", "AUTO", "tiled" }) |bad| {
++        try T.expectError(error.InvalidEnvironment, env.value(?u32, "TF_QWEN4_METAL_PROJECTION", bad, null));
++    }
++}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Reproducible ~268K prompt overflow resilience test (> 262,144 hard context cliff)
-for DUNNO 1.0.1 Proxy (RTX 5090 & RTX PRO 6000 profiles).
+for DUNNO 1.0.2 Proxy (RTX 5090 & RTX PRO 6000 profiles).
 
 Verifies that a 12-turn agentic session exceeding the 262,144-token context window
 is transparently compacted (preserving system prompt, tools, and recent turns) and

@@ -4,7 +4,7 @@
 # Built on upstream TensorFold (by Ash Hart & Jürgen Schmied) + MiaAI-Lab patches (0001..0050)
 # + DUNNO SM120 optimization, branding & v1.0.1 patch stack (0054..0085).
 #
-# Reads the single-source SemVer from root VERSION (default: 1.0.1).
+# Reads the single-source SemVer from root VERSION (default: 1.0.2).
 # Assembles:
 #   1. Upstream TensorFold (PR #4441 C4, pinned commit dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568)
 #   2. Upstream MiaAI-Lab patches 0001..0050 (pinned UPSTREAM_RECIPE_REF=43aa991 unless --upstream-patches-dir is set)
@@ -27,9 +27,9 @@
 #
 # Usage:
 #   ./scripts/build_cuda.sh                                        # local native build -> dunno-engine:<VERSION>
-#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.0.1
+#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.0.2
 #   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball       # portable build + ./dunno-engine-sm120-<VERSION>.tar.gz
-#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.1.tar.gz
+#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.2.tar.gz
 #
 # Options:
 #   --cpu <target>               Zig CPU target (default: native; use x86_64_v3 for portable/Colab binaries)
@@ -44,7 +44,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOCAL_PATCHES_DIR="$REPO_ROOT/patches"
-RELEASE_VERSION="1.0.1"
+RELEASE_VERSION="1.0.2"
 if [[ -f "$REPO_ROOT/VERSION" ]]; then
   _v="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
   [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
@@ -295,7 +295,7 @@ ARG NATIVE_FP_DECODE=1
 ARG ZIG_CPU=native
 ARG ZIG_ARCH=x86_64
 ARG PORTABLE_BUILD=0
-ARG RELEASE_VERSION=1.0.1
+ARG RELEASE_VERSION=1.0.2
 RUN --mount=type=cache,id=dunno-zig-global,target=/root/.cache/zig \
     cd /src && \
     NFP_FLAG=""; if [ "${NATIVE_FP_DECODE}" = "1" ]; then NFP_FLAG="-Dnative-fp-decode=true"; fi && \
@@ -383,7 +383,7 @@ RUN ln -sf /opt/dunno/native/bin/dunno /usr/local/bin/dunno && \
     dunno --version
 ARG PATCHES_HASH
 ARG SM=120
-ARG RELEASE_VERSION=1.0.1
+ARG RELEASE_VERSION=1.0.2
 LABEL org.opencontainers.image.title="DUNNO" \
       org.opencontainers.image.description="Deep Unified Neural Network Optimizer — CUDA SM120 inference engine (forked from TensorFold)" \
       org.opencontainers.image.version="${RELEASE_VERSION}" \

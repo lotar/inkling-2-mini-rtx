@@ -9,10 +9,15 @@ python3 swebench/verify_regrade.py /path/to/jobs/direct /path/to/jobs/direct-reg
 
 The command reports first-pass and replay scores only after it finds one
 completed trial per expected task in each job, matching task checksums, binary
-rewards, and a replay record for each source patch. A patch that applies cleanly
-can still fail its tests and earn zero. A missing trial, verifier exception,
-or failed patch application exits nonzero. For an interrupted run, report the
-number of completed regrades alongside the planned denominator.
+rewards, and a replay record (including matching patch SHA-256 when recorded)
+for each source patch. Starting in DUNNO `1.0.2`, `--strict-parity` is enabled
+by default: any per-task `shared != fresh` reward mismatch exits nonzero (pass
+`--no-strict-parity` for diagnostic mode), and the summary also reports total
+trial attempt counts (`source_attempts`, `replay_attempts`). A patch that
+applies cleanly can still fail its tests and earn zero. A missing trial,
+verifier exception, or failed patch application exits nonzero. For an
+interrupted run, report the number of completed regrades alongside the planned
+denominator.
 
 ## Recovering a run after a Spot interruption
 

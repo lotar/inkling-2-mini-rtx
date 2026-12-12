@@ -6,17 +6,17 @@
 
 ## Single Source of Truth
 
-The root [`VERSION`](./VERSION) file contains the exact release version on a single line (e.g., `1.0.0`) and is the **only** place where the release number is authoritatively defined. Every shipped artifact derives from `VERSION`:
+The root [`VERSION`](./VERSION) file contains the exact release version on a single line (e.g., `1.0.2`) and is the **only** place where the release number is authoritatively defined. Every shipped artifact derives from `VERSION`:
 
-| Artifact | Derived Format | Example (`VERSION=1.0.0`) |
+| Artifact | Derived Format | Example (`VERSION=1.0.2`) |
 |---|---|---|
-| **Git release tag** | `vX.Y.Z` | `v1.0.0` |
-| **CUDA Docker image** (`scripts/build_cuda.sh`, `rtx5090/`, `rtx6000/`) | `dunno-engine:X.Y.Z` | `dunno-engine:1.0.0` |
-| **Portable Colab / bare-metal tarball** (`scripts/build_cuda.sh`, `colab/`) | `dunno-engine-sm120-X.Y.Z.tar.gz` | `dunno-engine-sm120-1.0.0.tar.gz` |
-| **Proxy `/health` endpoint** (`proxy/dunno_proxy.py`) | `"release": "X.Y.Z"`, `"version": "dunno-proxy/X.Y.Z"`, `"git_sha"` | `"release": "1.0.0"`, `"version": "dunno-proxy/1.0.0"` |
-| **Changelog heading** (`CHANGELOG.md`) | `## [X.Y.Z] — YYYY-MM-DD` | `## [1.0.0] — 2026-12-11` |
+| **Git release tag** | `vX.Y.Z` | `v1.0.2` |
+| **CUDA Docker image** (`scripts/build_cuda.sh`, `rtx5090/`, `rtx6000/`) | `dunno-engine:X.Y.Z` | `dunno-engine:1.0.2` |
+| **Portable Colab / bare-metal tarball** (`scripts/build_cuda.sh`, `colab/`) | `dunno-engine-sm120-X.Y.Z.tar.gz` | `dunno-engine-sm120-1.0.2.tar.gz` |
+| **Proxy `/health` endpoint** (`proxy/dunno_proxy.py`) | `"release": "X.Y.Z"`, `"version": "dunno-proxy/X.Y.Z"`, `"git_sha"` | `"release": "1.0.2"`, `"version": "dunno-proxy/1.0.2"` |
+| **Changelog heading** (`CHANGELOG.md`) | `## [X.Y.Z] — YYYY-MM-DD` | `## [1.0.2] — 2026-12-12` |
 
-> **Internal patch sequence numbers vs. release versions:** Files under `patches/` (`0001`–`0082`) keep monotonic 4-digit patch numbers strictly for upstream TensorFold build lineage and deterministic `git apply` ordering. They are **not** user-facing release versions.
+> **Internal patch sequence numbers vs. release versions:** Files under `patches/` (`0054`–`0085`, excluding `0064`, atop upstream MiaAI-Lab `0001`–`0050`) and `patches/metal/` (`0001`–`0004`) keep monotonic 4-digit patch numbers strictly for upstream TensorFold build lineage and deterministic `git apply` ordering. They are **not** user-facing release versions.
 
 ---
 
@@ -35,10 +35,14 @@ The root [`VERSION`](./VERSION) file contains the exact release version on a sin
 3. **Run full verification suite:**
    ```bash
    (cd patches && sha256sum -c SHA256SUMS.txt)
+   (cd patches/metal && shasum -a 256 -c SHA256SUMS.txt)
    python3 -B -I proxy/test_dunno_proxy.py
    python3 -B -I mac-metal/test_preflight_mac_mem.py
    python3 -B -I swebench/test_run_swebench.py
    python3 -B swebench/test_verify_regrade.py
+   python3 -B swebench/test_harness_hygiene.py
+   python3 -B -I benchmarks/test_verify_numerics_kl.py
+   python3 -B benchmarks/verify_numerics_kl.py self-test
    ```
    plus `bash -n` on all shell scripts and `docker compose config -q` on `rtx5090/` and `rtx6000/`.
 4. **Independent 2-lane review:** Have two independent review lanes verify diff correctness, zero-benchmax compliance, portability gates (`0-zmm` & `GLIBC<=2.34` on portable `x86_64_v3` builds), and `0 B` default inference SSD writes.

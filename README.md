@@ -81,7 +81,7 @@ Builds `dunno-engine:1.0.2` (derived from root [`VERSION`](./VERSION)) by compil
 
 ### Step 2A — Launch on RTX 5090 (32 GB) — Proxy Mode (Default)
 
-Starts **`dunno-engine` (`max`, uniform `T=1.0`)** internally behind **`dunno-proxy` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8897/v1`:
+Starts **`dunno-engine`** with our KL-proven **`B_ring` exact default** (`RING_KV_BF16=1`, `FULL_KV_BF16=0`, exact BF16 attention/experts, `max`, uniform `T=1.0`; opt-in **`C_ring` `FAST_FP8`** preset documented in [`rtx5090/.env.example`](rtx5090/.env.example)) internally behind **`dunno-proxy` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8897/v1`:
 
 ```bash
 cd rtx5090
@@ -93,7 +93,7 @@ docker compose logs -f
 
 ### Step 2B — Launch on RTX PRO 6000 (96 GB) — Proxy Mode (Default)
 
-Starts **`dunno-engine` (`max`, uniform `T=1.0`)** internally behind **`dunno-proxy` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
+Starts **`dunno-engine`** with our KL-proven **`R` / `B_both` all-BF16 KV default** (`FULL_KV_BF16=1`, `RING_KV_BF16=1`, exact `0.000e+00` KL across all 48 attention visits, `max`, uniform `T=1.0`) internally behind **`dunno-proxy` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
 
 ```bash
 cd rtx6000
@@ -105,7 +105,7 @@ docker compose logs -f
 
 ### Step 2C — Build & Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
 
-Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`40c4595f9`) + [`patches/metal/`](patches/metal/) (`0001`–`0004`) into `mac-metal/bin/dunno`, then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
+Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`40c4595f9`) + [`patches/metal/`](patches/metal/) (`0001`–`0004`, including chip-aware Qwen4 Metal projection `DUNNO_QWEN4_METAL_PROJECTION=auto`: `Ultra=wide`, `Base/Pro/Max=scalar`) into `mac-metal/bin/dunno`, then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
 
 ```bash
 ./scripts/build_metal.sh
@@ -271,6 +271,10 @@ Model weights and speculative drafters are **not** included in this repository a
    (cd patches && sha256sum -c SHA256SUMS.txt)
    (cd patches/metal && shasum -a 256 -c SHA256SUMS.txt)
    ```
+5. **KL-Proven Precision & Metal 4 Projection Defaults (`v1.0.2`):**
+   - **RTX 5090 (32 GB):** Defaults to **`B_ring`** (`RING_KV_BF16=1`, `FULL_KV_BF16=0`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`). For opt-in `FAST_FP8` (**`C_ring`**), set `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1` while keeping `RING_KV_BF16=1`, `FULL_KV_BF16=0`, and `FOUROVERSIX=0`.
+   - **RTX PRO 6000 (96 GB) / Colab G4:** Defaults to **`R` / `B_both`** all-BF16 (`FULL_KV_BF16=1`, `RING_KV_BF16=1`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`).
+   - **Apple Silicon Metal (`40c4595f9` + `0001`–`0004`):** Defaults to chip-aware `DUNNO_QWEN4_METAL_PROJECTION=auto` (`Ultra=wide`, `Base/Pro/Max=scalar`; override with `scalar|wide|auto`).
 
 ### 1. Download Identical Model Weights (Not Bundled)
 Download into a local directory `$MODEL_ROOT` (using `huggingface-cli` or `hf download`):
@@ -313,7 +317,7 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 
 ### 3. Full Verification Gate (Run Before Claiming Reproduction)
 ```bash
-# 1. Offline unit tests (all proxy, Metal preflight, SWE-bench hygiene & KL harness tests + self-test must pass)
+# 1. Offline unit tests (all 176 proxy, Metal preflight, SWE-bench hygiene & KL harness tests + self-test must pass)
 python3 -B -I proxy/test_dunno_proxy.py
 python3 -B -I mac-metal/test_preflight_mac_mem.py
 python3 -B -I swebench/test_run_swebench.py
@@ -334,4 +338,4 @@ DUNNO_API_KEY="$DUNNO_API_KEY" python3 benchmarks/bench_suite.py --base-url http
 1. Clone [`scaleapi/SWE-bench_Pro-os`](https://github.com/scaleapi/SWE-bench_Pro-os) (`v2.0.0`) with Harbor + `mini-swe-agent`.
 2. Apply [`swebench/host_mini_swe_try_finally.patch`](swebench/host_mini_swe_try_finally.patch) so patches are cleanly extracted even on agent time-limit exit (`try...finally`).
 3. Run [`swebench/run_swebench.sh`](swebench/run_swebench.sh) using [`swebench/mini_local.yaml`](swebench/mini_local.yaml) (`step_limit: 0`, `reasoning_effort: max`, `PROXY_MINIMAL_MODE=1`, `210K` compaction; disclose `command_timeout=300` vs stock `60`).
-4. Independently re-grade patches in fresh clean Docker containers using [`swebench/verify_regrade.py`](swebench/verify_regrade.py) (see [`swebench/REGRADING.md`](swebench/REGRADING.md)) and verify `51/51` shared == fresh parity.
+4. Independently re-grade patches in fresh clean Docker containers using [`swebench/verify_regrade.py`](swebench/verify_regrade.py) (`--strict-parity` ON by default; see [`swebench/REGRADING.md`](swebench/REGRADING.md)) and verify `51/51` shared == fresh parity.

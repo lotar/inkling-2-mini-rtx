@@ -1,7 +1,6 @@
 --- a/v2/tooling/host_mini_swe.py
 +++ b/v2/tooling/host_mini_swe.py
-@@ -20,7 +20,13 @@
- # stub line 20
+@@ -21,6 +21,12 @@
  import asyncio
  import json
 +import os
@@ -14,7 +13,7 @@
  from pathlib import Path
  from typing import Any
  
-@@ -31,20 +37,194 @@
+@@ -31,19 +37,193 @@
  from harbor.models.agent.context import AgentContext
  
  _MARKER = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
@@ -158,8 +157,8 @@
 +        f"cd {q_cwd} && "
 +        '__dunno_idx=$(mktemp /dev/shm/dunno_idx.XXXXXX 2>/dev/null || mktemp /tmp/dunno_idx.XXXXXX); '
 +        'trap "rm -f \\"$__dunno_idx\\"" EXIT; '
-+        '__dunno_gdir=$(git rev-parse --git-dir 2>/dev/null || echo .git); '
-+        'cp -f "$__dunno_gdir/index" "$__dunno_idx" 2>/dev/null || true; '
++        'rm -f "$__dunno_idx"; '
++        'GIT_INDEX_FILE="$__dunno_idx" git read-tree HEAD 2>/dev/null || true; '
 +        'if GIT_INDEX_FILE="$__dunno_idx" git add -A; then '
 +        'GIT_INDEX_FILE="$__dunno_idx" git diff --cached; '
 +        'else echo "[dunno-capture] git add -A failed; falling back to git diff HEAD" >&2; git diff HEAD; fi'
@@ -209,7 +208,6 @@
 +            _pipestatus_wrapped = True
          t = timeout or self.timeout
          # exec is async on the harbor side; the agent loop runs in a worker thread.
- # stub line 50
 @@ -60,6 +240,24 @@
              output = {"output": "", "returncode": -1,
                        "exception_info": f"An error occurred while executing the command: {e}",

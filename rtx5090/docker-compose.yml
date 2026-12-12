@@ -35,7 +35,7 @@ services:
       #   #1 5-seed pi20-bench (97/100 clean, 5/5 #09, 0 timeouts).
       # Opt-in FAST_FP8 (`C_ring`) preset in .env: RING_KV_BF16=1, DUNNO_INKLING2_ATTN_FP8=1,
       #   DUNNO_INKLING2_ATTN_FP8_TC=1, DUNNO_INKLING2_PREFILL_TC=1, DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0
-      #   (22.0K prefill +60.8%, 297.5 tok/s c=1, 494.3 tok/s c=4 +13.1%, +3.31 GiB WDDM-safe 262K margin).
+      #   (22.0K prefill +60.8% vs B_ring, 297.5 tok/s c=1 +12.4%, 494.3 tok/s c=4 +11.2%, +3.31 GiB WDDM-safe 262K margin).
       # Keep FOUROVERSIX=0: regressed both cold prefill speed (-6%..-9%) and KL on live sm_120 silicon.
       DUNNO_INKLING2_SHARED_KV: "1"
       DUNNO_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-38}"

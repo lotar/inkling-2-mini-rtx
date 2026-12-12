@@ -178,6 +178,12 @@ class HarnessHygieneTests(unittest.TestCase):
         self.tmp_dir = Path(tmp.name)
         self.mod, self.Submitted = _load_patched_host_mini_swe(self.tmp_dir)
 
+    def test_patch_contains_no_synthetic_stub_context_lines(self):
+        patch_text = PATCH_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("# stub line", patch_text)
+        self.assertNotIn("# filler line", patch_text)
+        self.assertIn("@@ -21,6 +21,12 @@\n import asyncio\n", patch_text)
+
     def test_mini_local_yaml_hygiene_rules_and_observation_template(self):
         doc = yaml.safe_load(YAML_PATH.read_text())
         inst = doc["agent"]["instance_template"]

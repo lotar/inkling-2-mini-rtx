@@ -51,14 +51,14 @@ Carried through TensorFold and MiaAI-Lab's `0001`–`0050` patch series:
 
 ---
 
-## 4. What DUNNO Adds (`patches/0054`–`0082`, Metal Fork & DUNNO Proxy)
+## 4. What DUNNO Adds (`patches/0054`–`0085`, Metal Fork & DUNNO Proxy)
 
-- **CUDA SM120 Foundation & Optimization Stack (`patches/0054`–`0061` + 20 ordered patches `0062`, `0063`, `0065`–`0082`; omitted `0064`):**
+- **CUDA SM120 Foundation & Optimization Stack (`patches/0054`–`0061` + 23 ordered patches `0062`, `0063`, `0065`–`0085`; omitted `0064`):**
   - Shared-KV pool (`0054`), two-stage soft thinking landing (`0055`, `0070`, `0078`), `32K` warn cap + zero-cost DFlash2 logprobs (`0056`), 2,048-token paged global KV with host RAM spill & decode-end snapshotting (`0057`), mixed BF16 full-attention KV (`0058`), async pinned DMA + hot-slot VRAM residency (`0059`), 256-entry LRU wide CUDA-graph cache + SM120 split-K scaling (`0060`), and calibrated SM120 speculative cost curves (`0061`).
-  - Hybrid Suffix-Lookup + DFlash2 speculation (`0062`, `0072`), opt-in persistent NVMe KV cache with 8-thread `pread` (`0063`, `0072`), verified SM120 fused decode/prefill kernels (`0065`–`0077`: `SLIDING_V2`, `CONV_V2`, `QKV_V2`, `COMBINE_V2`, dynamic `PROMPT_ROWS`), self-healing CUDA graph cache (`0075`), native `reasoning_effort="auto"` (`0079`), Zig slice unit-test fix (`0080`), clean `0055`/`0079` KV prefix preservation + general tool-call wrap + internal chosen-token NLL (`0081`), and `DUNNO` rebrand + `DUNNO_*` environment bridge (`0082`).
-- **Apple Silicon Metal Unified Stack (`mac-metal/`):**
-  - Metal `qwen4_moe` NVFP4/Block-FP8 + `inkling2` adaptive effort, suffix+DFlash2 speculation, persistent NVMe KV support (OFF by default), clean KV prefix hygiene, native launcher (`mac-metal/serve_metal.sh`), macOS Memory Preflight (`mac-metal/preflight_mac_mem.py`), and declarative model profiles.
-- **DUNNO Proxy (`proxy/dunno_proxy.py` + 128 offline tests):**
+  - Hybrid Suffix-Lookup + DFlash2 speculation (`0062`, `0072`), opt-in persistent NVMe KV cache with 8-thread `pread` (`0063`, `0072`), verified SM120 fused decode/prefill kernels (`0065`–`0077`: `SLIDING_V2`, `CONV_V2`, `QKV_V2`, `COMBINE_V2`, dynamic `PROMPT_ROWS`), self-healing CUDA graph cache (`0075`), native `reasoning_effort="auto"` (`0079`), Zig slice unit-test fix (`0080`), clean `0055`/`0079` KV prefix preservation + general tool-call wrap + internal chosen-token NLL (`0081`), `DUNNO` rebrand + `DUNNO_*` environment bridge (`0082`), BF16 sliding-ring KV + `fouroversix_mae` opt-ins (`0083`), answer-phase loop guard + `think_arm` fix + opt-in `DUNNO_PGMD` (`0084`), and dual-fit same-turn KV anchor pinning + `dunno_env.zig` cleanup (`0085`).
+- **Apple Silicon Metal Unified Stack (`mac-metal/`, `patches/metal/0001`–`0004`):**
+  - Metal `qwen4_moe` NVFP4/Block-FP8 + `inkling2` adaptive effort, suffix+DFlash2 speculation, persistent NVMe KV support (OFF by default), clean KV prefix hygiene, MTP KV-resume, GPU verify draws + keyed-Gumbel DFlash2, Zero-RoPE delete-only KV splice, `c >= 2` batch concurrency, 32-lane SIMD `q4_route` dispatch (`#6663`), chip-aware Qwen4 projection default (`Ultra=wide`, `Max/Pro/Base=scalar`), native launcher (`mac-metal/serve_metal.sh`), macOS Memory Preflight (`mac-metal/preflight_mac_mem.py`), and declarative model profiles.
+- **DUNNO Proxy (`proxy/dunno_proxy.py` + 139 offline tests):**
   - 100% Python 3 stdlib multi-model & multi-platform proxy (`5090`, `6000`, `colab`, `mac-metal`) featuring DUNNO Minimal (`210K` watermark-quantized stale-reasoning compaction, `0 B` SSD writes) as default and opt-in 4-tier Quorum-2 consensus with anti-loop escape & `run_python` verification.
 - **Turnkey Packaging & Verification:**
   - Single-command RTX 5090 / RTX PRO 6000 Docker Compose stacks, reproducible `scripts/build_cuda.sh` with automated `0-zmm` & `GLIBC<=2.34` portability gates, Google Colab G4 controller (`colab/dunno-colab`), and SWE-bench Pro V2 runner & fresh-sandbox re-grade verifiers (`swebench/`).

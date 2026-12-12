@@ -5636,6 +5636,65 @@ class TestSlice1HygieneAndCompaction(unittest.TestCase):
             p_rec.close()
             b_rec.close()
 
+    def test_136_small_cap_guard_skips_chat_template_kwargs_none_and_enable_thinking_false(self):
+        """P2 guard: chat_template_kwargs.reasoning_effort='none' or enable_thinking=False must NOT inject thinking_budget."""
+        caps = dp.BackendCapabilities(model_profile="inkling2", supports_thinking_budget=True)
+        cfg = dp.DunnoProxyConfig(profile="5090", backend="http://127.0.0.1:9", small_cap_think_guard=True)
+
+        req_ctk_none = {"max_tokens": 256, "chat_template_kwargs": {"reasoning_effort": "none"}}
+        self.assertIsNone(dp._apply_small_cap_think_guard(req_ctk_none, caps, cfg))
+        self.assertNotIn("thinking_budget", req_ctk_none)
+
+        req_ctk_off = {"max_tokens": 256, "chat_template_kwargs": {"enable_thinking": False}}
+        self.assertIsNone(dp._apply_small_cap_think_guard(req_ctk_off, caps, cfg))
+        self.assertNotIn("thinking_budget", req_ctk_off)
+
+        req_top_off = {"max_tokens": 256, "enable_thinking": False}
+        self.assertIsNone(dp._apply_small_cap_think_guard(req_top_off, caps, cfg))
+        self.assertNotIn("thinking_budget", req_top_off)
+
+        # Control: chat_template_kwargs with reasoning_effort="medium" still triggers guard
+        req_ctk_med = {"max_tokens": 256, "chat_template_kwargs": {"reasoning_effort": "medium"}}
+        self.assertEqual(dp._apply_small_cap_think_guard(req_ctk_med, caps, cfg), 115)
+        self.assertEqual(req_ctk_med["thinking_budget"], 115)
+
+    def test_137_delete_only_compaction_preserves_returncode_only_json_without_corruption(self):
+        """P2 compaction: delete_only=True on a returncode-only JSON dict (e.g. stdout key) must return untouched valid JSON."""
+        raw = json.dumps({"returncode": 0, "stdout": "line\n" * 1200}, indent=2)
+        out_s, freed = dp._compact_text_payload(raw, 3000, 1000, 800, structured=True, delete_only=True)
+        self.assertEqual(freed, 0)
+        self.assertEqual(out_s, raw)
+        parsed = json.loads(out_s)
+        self.assertEqual(parsed["returncode"], 0)
+
+    def test_138_consensus_mode_n1_fast_path_preserves_caller_seed(self):
+        """P2 consensus: opt-in PROXY_MINIMAL_MODE=0 N=1 fast paths preserve caller `seed`."""
+        b = MockBackend(handler=lambda body, i: make_completion(content="The answer is 42."))
+        p = RunningProxy(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                backend=b.url,
+                engine_has_0079="1",
+                proxy_minimal_mode=False,
+                nontool_py_tool=False,
+            )
+        )
+        try:
+            st, resp = p.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": "Inkling",
+                    "messages": [{"role": "user", "content": "What is 6 * 7?"}],
+                    "seed": 314159,
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertGreaterEqual(len(b.requests), 1)
+            self.assertEqual(b.requests[0]["body"].get("seed"), 314159)
+        finally:
+            p.close()
+            b.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

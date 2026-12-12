@@ -55,9 +55,10 @@ Key capabilities in the ordered stack:
 # KL-proven RTX 5090 Exact Default (`B_ring`: RING_KV_BF16=1, rest 0):
 #   #1 KL (2.94e-4 Med KL0, 0.046 Max MKL, 16/16 P16), +2.70 GiB 262K boot margin (40/48 visits BF16),
 #   #1 5-seed pi20-bench (97/100 clean, 5/5 #09, 0 timeouts).
-# Opt-in FAST_FP8 (`C_ring`) speed preset: set ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1 (keeping RING_KV_BF16=1,
-#   FULL_KV_BF16=0, FOUROVERSIX=0) for 22.0K cold prefill (+60.8%), 297.5 tok/s c=1, 494.3 tok/s c=4 (+13.1%),
-#   and +3.31 GiB WDDM-safe 262K boot margin. Always keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
+# Opt-in FAST_FP8 (`C_ring`) speed preset: set DUNNO_INKLING2_ATTN_FP8=1, DUNNO_INKLING2_ATTN_FP8_TC=1,
+#   DUNNO_INKLING2_PREFILL_TC=1 (keeping RING_KV_BF16=1, FULL_KV_BF16=0, FOUROVERSIX=0) for 22.0K cold prefill
+#   (+60.8% vs B_ring), 297.5 tok/s c=1 (+12.4%), 494.3 tok/s c=4 (+11.2%), and +3.31 GiB WDDM-safe 262K boot margin.
+#   Always keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
 DUNNO_MEMORY_RESERVE_GIB=0.5
 DUNNO_INKLING2_EMBED_HOST=1
 DUNNO_INKLING2_KV_HOST_GIB=38
@@ -311,7 +312,7 @@ Shipped CUDA defaults in `v1.0.2` are backed by our hardened 8-config Blackwell 
 | **RTX PRO 6000 Default (`R` / `B_both`)** | `FULL_KV_BF16=1`, `RING_KV_BF16=1`, rest `0` `(1,1,0,0,0,0)` | **All 48 visits BF16** (8 global + 40 sliding rings) | **Exact BF16** | OOM on 32 GB 5090; **`>55 GiB` headroom on 96 GB 6000** | Exact `0.000e+00` KL reference — shipped default on `rtx6000/` & `colab/dunno_colab_g4.sh` |
 | **RTX 5090 Exact Default (`B_ring`)** | `FULL_KV_BF16=0`, **`RING_KV_BF16=1`**, rest `0` `(0,1,0,0,0,0)` | 40 sliding rings **BF16**, 8 global e4m3 | **Exact BF16** | **`+2.70 GiB`** (`6.89` vs `4.19 GiB`/win; WDDM-safe) | **`#1` KL (`2.94e-4` Med KL0, `0.046` Max MKL, `16/16` P16)** & **`#1` 5-seed `pi20` (`97/100` clean, `5/5` `#09`, `0` timeouts)** — shipped default on `rtx5090/` |
 | **`v1.0.1` e4m3 Baseline (`A`)** | All 6 flags `0` `(0,0,0,0,0,0)` | e4m3 on all 48 visits | **Exact BF16** | `+3.67 GiB` | `5.97e-4` Med KL0, `14/16` P16, `95/100` `pi20` clean (`39/51` HARD-51 baseline) |
-| **Opt-in `FAST_FP8` WDDM-Safe (`C_ring`)** | `FULL_KV_BF16=0`, **`RING_KV_BF16=1`**, `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1`, `FOUROVERSIX=0` `(0,1,1,1,1,0)` | 40 sliding rings **BF16**, 8 global e4m3 | FP8 attn weights + W4A4 prefill | **`+3.31 GiB`** (4.8× `V100`'s `+0.69 GiB`) | **Fastest overall:** **`22,014 tok/s`** cold prefill (`+60.8%`), **`297.5 tok/s`** `c=1`, **`494.3 tok/s`** `c=4` (`+13.1%`), `2.30e-3` Med KL0, `0.141` Max MKL |
+| **Opt-in `FAST_FP8` WDDM-Safe (`C_ring`)** | `FULL_KV_BF16=0`, **`RING_KV_BF16=1`**, `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1`, `FOUROVERSIX=0` `(0,1,1,1,1,0)` | 40 sliding rings **BF16**, 8 global e4m3 | FP8 attn weights + W4A4 prefill | **`+3.31 GiB`** (4.8× `V100`'s `+0.69 GiB`) | **Fastest overall:** **`22,014 tok/s`** cold prefill (`+60.8%` vs `B_ring`), **`297.5 tok/s`** `c=1` (`+12.4%`), **`494.3 tok/s`** `c=4` (`+11.2%`), `2.30e-3` Med KL0, `0.141` Max MKL |
 | **Historical `v1.0.0` Fast-FP8 (`V100`)** | `FULL_KV_BF16=1`, `RING_KV_BF16=0`, `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1`, `FOUROVERSIX=0` `(1,0,1,1,1,0)` | 8 global BF16, 40 rings e4m3 | FP8 attn weights + W4A4 prefill | `+0.69 GiB` (tight on WDDM) | `21,674 tok/s` cold prefill, `293.9` `c=1`, `494.0` `c=4`, `1.02e-3` Med KL0, `94/100` `pi20` clean (`p = 1.000` vs `A`) |
 | **Rejected `FOUROVERSIX=1`** | `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` | — | W4A4 `fouroversix_mae` | — | **Keep `0`:** regressed both cold prefill (`-6%` to `-9%`) and KL (`Med KL0` `3.95e-3`) on live RTX 5090 `sm_120` |
 

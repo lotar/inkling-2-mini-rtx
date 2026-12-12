@@ -2344,7 +2344,10 @@ def _compact_structured_json_delete_only(
     target_keys = {"output", "output_head", "output_tail"}
     spans = _find_top_level_str_field_spans(s, target_keys)
     if not spans:
-        return None
+        # Caller already verified `s` is a structured JSON dict (e.g. `returncode`-only or custom payload
+        # key); return `(s, 0)` instead of `None` so `_compact_text_payload` never falls back to raw string
+        # slicing that could corrupt JSON syntax.
+        return s, 0
     cand = s
     changed = False
     for key, (val_start, val_end) in sorted(spans.items(), key=lambda kv: kv[1][0], reverse=True):
@@ -6024,8 +6027,6 @@ def _query_agent_candidate(
         r["temperature"] = temperature
     if seed is not None:
         r["seed"] = int(seed)
-    else:
-        r.pop("seed", None)
     if state.caps.supports_logprobs or caller_want_logprobs:
         r["logprobs"] = True
     else:
@@ -8272,6 +8273,7 @@ def handle_agent_request(
                     tools_required=tools_required,
                     caller_want_logprobs=caller_want_logprobs,
                     seed=(uuid.uuid4().int & 0x7FFFFFFF) or 9,
+                    attempt_id=attempt_id,
                 )
                 if c_retry["code"] == 200:
                     cands.append(c_retry)
@@ -8457,6 +8459,7 @@ def handle_agent_request(
             tools_required=tools_required,
             caller_want_logprobs=caller_want_logprobs,
             seed=(uuid.uuid4().int & 0x7FFFFFFF) or 77,
+            attempt_id=attempt_id,
         )
         if c_pb.get("code") == 200:
             cands.append(c_pb)
@@ -8652,8 +8655,8 @@ def _query_nontool_candidate(
         r["messages"] = msgs
         if seed is not None:
             r["seed"] = int(seed) + turn - 1
-        else:
-            r.pop("seed", None)
+        elif r.get("seed") is not None and turn > 1:
+            r["seed"] = int(r["seed"]) + turn - 1
         if use_py:
             r["tools"] = _PY_TOOLS
             if turn == max_turns:
@@ -8999,6 +9002,7 @@ def handle_nontool_request(
                     caller_want_logprobs=caller_want_logprobs,
                     use_py=use_py,
                     seed=(uuid.uuid4().int & 0x7FFFFFFF) or 2,
+                    attempt_id=attempt_id,
                 )
                 q.put(("B", res))
 
@@ -9015,6 +9019,7 @@ def handle_nontool_request(
                     use_py=use_py,
                     cancel_group=cg_a2,
                     seed=(uuid.uuid4().int & 0x7FFFFFFF) or 3,
+                    attempt_id=attempt_id,
                 )
                 q.put(("A2", res))
 
@@ -9070,6 +9075,7 @@ def handle_nontool_request(
                     use_py=use_py,
                     cancel_group=cg,
                     seed=(uuid.uuid4().int & 0x7FFFFFFF) or (lane + 10),
+                    attempt_id=attempt_id,
                 )
                 q2.put(res)
 
@@ -9122,6 +9128,7 @@ def handle_nontool_request(
             caller_want_logprobs=caller_want_logprobs,
             use_py=False,
             seed=(uuid.uuid4().int & 0x7FFFFFFF) or 99,
+            attempt_id=attempt_id,
         )
         if esc_c.get("code") == 200:
             cands.append(esc_c)
@@ -9192,6 +9199,14 @@ def _apply_small_cap_think_guard(
     raw_eff = str(req.get("reasoning_effort") or "").strip().lower()
     if raw_eff == "none":
         return None
+    if req.get("enable_thinking") is False:
+        return None
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict):
+        if str(ctk.get("reasoning_effort") or "").strip().lower() == "none":
+            return None
+        if ctk.get("enable_thinking") is False:
+            return None
     raw_mt = req.get("max_completion_tokens")
     if raw_mt is None:
         raw_mt = req.get("max_tokens")

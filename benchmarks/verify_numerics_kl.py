@@ -267,7 +267,7 @@ def _extract_token_steps_with_counts(choice: dict[str, Any]) -> tuple[list[dict[
     Reading only `content` silently dropped reasoning tokens and produced 0-step false passes.
     """
     lp_obj = choice.get("logprobs") or {}
-    rc_list = lp_obj.get("reasoning_content") or []
+    rc_list = lp_obj.get("reasoning_content") or lp_obj.get("reasoning") or []
     ct_list = lp_obj.get("content") or []
 
     def _norm(items: list[dict[str, Any]], section: str) -> list[dict[str, Any]]:

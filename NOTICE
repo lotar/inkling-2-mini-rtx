@@ -1,8 +1,8 @@
 DUNNO — Deep Unified Neural Network Optimizer
 Copyright 2026 DUNNO contributors (Mladen Lotar and contributors)
 
-DUNNO's original CUDA SM120 engine patches (0054-0082, excluding 0064), Apple Silicon
-Metal extensions, OpenAI-compatible DUNNO Proxy, Docker/Compose & Metal launch recipes,
+DUNNO's original CUDA SM120 engine patches (0054-0085, excluding 0064), Apple Silicon
+Metal extensions (0001-0004), OpenAI-compatible DUNNO Proxy, Docker/Compose & Metal launch recipes,
 Colab scripts, benchmark harnesses, and documentation are licensed under the Apache
 License, Version 2.0 (see LICENSE).
 
@@ -17,15 +17,17 @@ retain their original copyright notices and licenses:
      commit dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568 from
      https://github.com/jschmied/TensorFold (TensorFold v1.3.2).
    - Apple Silicon Metal base: https://github.com/ashhart/TensorFold,
-     commit ee3be612b94dc719e30a7c5faacfc18cd97d3955 (TensorFold v1.4.1+).
+     commit 40c4595f9ee24e8da9daaad814eddf4c75c4ae85 (upgraded in v1.0.2 from
+     ee3be612b94dc719e30a7c5faacfc18cd97d3955).
    Copyright 2026 TensorFold contributors.
    Licensed under the Apache License, Version 2.0 from 0.6.0; code written before 0.6.0
    retains its MIT notice (reproduced below). TensorFold's NOTICE reads:
    "TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
 
-   The patch files in patches/ (0054-0082, excluding 0064) modify TensorFold's source and
-   are applied at image build time on top of MiaAI-Lab's upstream patch series (0001-0050).
-   The modifications in patches/0054-0082 are licensed under the Apache License 2.0; the
+   The patch files in patches/ (0054-0085, excluding 0064) and patches/metal/ (0001-0004)
+   modify TensorFold's source and are applied at image/binary build time on top of upstream
+   TensorFold (and MiaAI-Lab's 0001-0050 patch series on CUDA). The modifications in
+   patches/0054-0085 and patches/metal/0001-0004 are licensed under the Apache License 2.0; the
    TensorFold code they modify and quote as diff context stays under TensorFold's licenses
    (Apache-2.0, and MIT for pre-0.6.0 code). Upstream TensorFold LICENSES/, NOTICE,
    THIRD_PARTY_NOTICES.md, and docs/credits.md are preserved inside built containers and

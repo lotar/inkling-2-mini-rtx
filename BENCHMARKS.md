@@ -15,7 +15,7 @@ All active SM120 kernel optimizations (`SLIDING_V2=1`, `CONV_V2=1`, `QKV_V2=1`, 
 | Metric | Hardware | Weights | Historical Baseline | DUNNO SM120 Measured | Verified Delta / Note |
 |---|---|---|---:|---:|---|
 | **RTX 5090 `B_ring` Exact Default** (`v1.0.2`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `13,476` PF / `270.6` `c=1` / `436.7` `c=4` (`A`) | **`13,692` PF (20K) / `264.8` `c=1` / `444.4` `c=4`** | **`#1` KL (`2.94e-4`), `16/16` P16, `+2.70 GiB` 262K margin, `97/100` `pi20`** (see §1C) |
-| **RTX 5090 `C_ring` Opt-In `FAST_FP8`** (`v1.0.2`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `13,476` PF / `270.6` `c=1` / `436.7` `c=4` (`A`) | **`22,014` PF (20K) / `297.5` `c=1` / `494.3` `c=4`** | **`+60.8%` PF, `+9.9%` `c=1`, `+13.1%` `c=4`, `+3.31 GiB` WDDM-safe 262K margin** (see §1C) |
+| **RTX 5090 `C_ring` Opt-In `FAST_FP8`** (`v1.0.2`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `13,692` PF / `264.8` `c=1` / `444.4` `c=4` (`B_ring`) | **`22,014` PF (20K) / `297.5` `c=1` / `494.3` `c=4`** | **`+60.8%` PF, `+12.4%` `c=1`, `+11.2%` `c=4` vs `B_ring`** (`+63.4%` / `+10.0%` / `+13.2%` vs `A`), `+3.31 GiB` WDDM-safe 262K margin (see §1C) |
 | **Concurrent Decode `T3 n=1`** *(hist. `v1.0.0` `V100` fast-fp8)* | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `231.0 tok/s` (`0058–0061` uncal) | **`321.1 tok/s`** (`314.5` eng) | **`+39.0%`** vs prior shared-KV (`ATTN_FP8=1`) |
 | **Concurrent Decode `T3 n=2` agg.** *(hist. `v1.0.0` `V100` fast-fp8)* | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `315.6 tok/s` (upstream TF `v3.5`) / `417.6` (`0061`) | **`449.8–465.9 tok/s`** | **`+47.6%`** vs upstream TF `v3.5` (`ATTN_FP8=1`) |
 | **Concurrent Decode `T3 n=4` agg.** | 1× RTX PRO 6000 (96 GB) | `Inkling-2-Mini` | `483.4 tok/s` (`0057`) / `503.3` (`0061`) | **`597.5 tok/s`** | **`+23.6%`** vs `0057` (`+18.7%` vs `0061` uncal) |
@@ -53,7 +53,7 @@ Motivated by community feedback from **James Arslan's [`pi20-bench`](https://git
 | Preset | Flags `(F,R,A8,TC,PF,4o6)` | 262K Boot Margin | Cold PF 20K / 41K (`tok/s`) | `c=1` (`tok/s`) | `c=4` Agg / Stream (`tok/s`) | Med KL0 / Max MKL | P16 | 5-Seed `pi20` Clean (`#09` / TO) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **`B_ring` (Exact Default)** | `(0,1,0,0,0,0)` | **`+2.70 GiB`** | `13,692 / 13,130` | `264.8` (`277.8` OLS) | `444.4 / 133.5` | **`2.94e-4` / `0.046`** | **`16/16`** | **`97/100`** (`5/5` `#09`, `0` TO) |
-| **`C_ring` (Opt-In `FAST_FP8`)** | `(0,1,1,1,1,0)` | **`+3.31 GiB`** | **`22,014 / 20,830`** (`+60.8%`) | **`297.5`** | **`494.3 / 145.3`** (`+13.1%`) | `2.30e-3` / `0.141` | `11/16` | *(WDDM-safe `FAST_FP8`)* |
+| **`C_ring` (Opt-In `FAST_FP8`)** | `(0,1,1,1,1,0)` | **`+3.31 GiB`** | **`22,014 / 20,830`** (`+60.8%` vs `B_ring`) | **`297.5`** (`+12.4%`) | **`494.3 / 145.3`** (`+11.2%`) | `2.30e-3` / `0.141` | `11/16` | *(WDDM-safe `FAST_FP8`)* |
 | **`V100` (Hist. `v1.0.0` Fast-FP8)** | `(1,0,1,1,1,0)` | `+0.69 GiB` | `21,674 / 20,697` | `293.9` (`310.8` OLS) | `494.0 / 143.6` | `1.02e-3` / `0.252` | `11/16` | `94/100` (`4/5` `#09`, `1` TO) |
 
 ### Full 8-Config Stage 1 KL Matrix + Microbench (RTX 5090 `32,607 MiB`, `sm_120`)
@@ -80,7 +80,7 @@ Motivated by community feedback from **James Arslan's [`pi20-bench`](https://git
 | **`V100`** *(`v1.0.0` Fast-FP8)* | `94 / 100` (`19,19,20,17,19`) | `95 / 100` | `4 / 5` | `1` | `2,188.94 s` | `583,196` | `266.4 / 268.3` | **`310.8 tok/s`** (`0.9807`) | `740 / 92 / 807` |
 
 - **Zero Quality Regression Confirmed (`V100` vs `A`):** Fisher's exact two-sided `p = 1.000` (`95/100` vs `94/100` clean; `4/5` vs `4/5` on `#09`). Crucially, `V100` (`seed=461`) reproduced the exact same `#09` `total_balance()` torn-snapshot hidden failure (`vis=0, hid=101`) observed in single-run `v1.0.1` feedback, proving it was stochastic `T=1.0` variance rather than a `v1.0.1` quality regression — while **`B_ring`** achieved `97/100` clean, `5/5` on `#09`, `0` timeouts, and the fastest wall time (`1,853.79 s`).
-- **\*External Load Disclosure:** During Config `A`'s first three seeds (`113, 227, 349`), background LAN client traffic shared the host, depressing `A`'s effective `tok/s` (`199–216`) vs. uncontended seeds `461` & `577` (`251–258 tok/s`). Comparing uncontended seeds `461, 577`, `V100` beats `A` by `+11.9%` (`p < 0.001`) and `B_ring` by `+9.8%`, matching isolated Stage 1 silicon microbenches within `1%`.
+- **\*External Load Disclosure:** During Config `A`'s first three seeds (`113, 227, 349`), background LAN client traffic shared the host, depressing `A`'s effective `tok/s` (`199–216`) vs. uncontended seeds `461` & `577` (`251–258 tok/s`). Comparing uncontended seeds `461, 577` (paired geometric mean `eff_tps`), `V100` beats `A` by **`+14.35%`** (`n=38`, `t=+6.56`, `p < 0.001`) and beats `B_ring` by **`+12.53%`** (`n=40`, `t=+6.63`, `p < 0.001`), while `B_ring` vs `A` is `+0.83%` (`n=38`, `t=+0.39`) — consistent with isolated Stage 1 silicon microbenches (`V100` vs `A`: `+8.6%` `c=1`; `V100` vs `B_ring`: `+11.0%` `c=1`).
 
 ---
 
